@@ -1,9 +1,9 @@
 package main
 
 import (
-	"github.com/michaelquigley/pfxlog"
 	"github.com/hanzozt/sdk-golang/example/reflect/cmd"
 	"github.com/hanzozt/sdk-golang/zt"
+	"github.com/michaelquigley/pfxlog"
 	"github.com/sirupsen/logrus"
 	"github.com/spf13/cobra"
 )

@@ -2,9 +2,9 @@ package edge
 
 import (
 	"fmt"
+	"github.com/hanzozt/edge-api/rest_model"
 	"github.com/michaelquigley/pfxlog"
 	"github.com/mitchellh/mapstructure"
-	"github.com/hanzozt/edge-api/rest_model"
 	"github.com/pkg/errors"
 	"net"
 	"slices"

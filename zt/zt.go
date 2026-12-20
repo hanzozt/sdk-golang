@@ -35,7 +35,6 @@ import (
 
 	"github.com/go-openapi/strfmt"
 	"github.com/google/uuid"
-	"github.com/kataras/go-events"
 	"github.com/hanzozt/edge-api/rest_client_api_client/authentication"
 	"github.com/hanzozt/edge-api/rest_client_api_client/service"
 	rest_session "github.com/hanzozt/edge-api/rest_client_api_client/session"
@@ -46,10 +45,10 @@ import (
 	apis "github.com/hanzozt/sdk-golang/edge-apis"
 	"github.com/hanzozt/sdk-golang/xgress"
 	"github.com/hanzozt/secretstream/kx"
+	"github.com/kataras/go-events"
 	"github.com/zitadel/oidc/v3/pkg/oidc"
 
 	"github.com/cenkalti/backoff/v4"
-	"github.com/michaelquigley/pfxlog"
 	"github.com/hanzozt/channel/v4"
 	"github.com/hanzozt/channel/v4/latency"
 	"github.com/hanzozt/edge-api/rest_client_api_client/current_api_session"
@@ -61,6 +60,7 @@ import (
 	"github.com/hanzozt/sdk-golang/zt/edge/network"
 	"github.com/hanzozt/sdk-golang/zt/signing"
 	"github.com/hanzozt/transport/v2"
+	"github.com/michaelquigley/pfxlog"
 	cmap "github.com/orcaman/concurrent-map/v2"
 	metrics2 "github.com/rcrowley/go-metrics"
 	"github.com/sirupsen/logrus"

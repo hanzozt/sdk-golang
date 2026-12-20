@@ -9,11 +9,11 @@ import (
 
 	"github.com/go-openapi/runtime"
 	"github.com/go-openapi/strfmt"
-	"github.com/michaelquigley/pfxlog"
 	"github.com/hanzozt/edge-api/rest_model"
 	"github.com/hanzozt/identity"
 	"github.com/hanzozt/sdk-golang/zt/edge/network"
 	"github.com/hanzozt/sdk-golang/zt/sdkinfo"
+	"github.com/michaelquigley/pfxlog"
 )
 
 type AuthMethod string

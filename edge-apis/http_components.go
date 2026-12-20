@@ -8,8 +8,8 @@ import (
 	"net/url"
 	"time"
 
-	"github.com/michaelquigley/pfxlog"
 	"github.com/hanzozt/edge-api/rest_util"
+	"github.com/michaelquigley/pfxlog"
 )
 
 // Components provides the foundational HTTP client infrastructure for OpenAPI clients,

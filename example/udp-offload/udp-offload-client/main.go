@@ -3,8 +3,8 @@ package main
 import (
 	"bufio"
 	"fmt"
-	"github.com/michaelquigley/pfxlog"
 	"github.com/hanzozt/sdk-golang/zt"
+	"github.com/michaelquigley/pfxlog"
 	"io"
 	"os"
 )

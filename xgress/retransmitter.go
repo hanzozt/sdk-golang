@@ -1,8 +1,8 @@
 package xgress
 
 import (
-	"github.com/michaelquigley/pfxlog"
 	"github.com/hanzozt/metrics"
+	"github.com/michaelquigley/pfxlog"
 	"sync/atomic"
 )
 

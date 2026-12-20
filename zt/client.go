@@ -33,7 +33,6 @@ import (
 	"github.com/go-openapi/strfmt"
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/google/uuid"
-	"github.com/michaelquigley/pfxlog"
 	"github.com/hanzozt/edge-api/rest_client_api_client/authentication"
 	"github.com/hanzozt/edge-api/rest_client_api_client/current_api_session"
 	"github.com/hanzozt/edge-api/rest_client_api_client/current_identity"
@@ -50,6 +49,7 @@ import (
 	apis "github.com/hanzozt/sdk-golang/edge-apis"
 	"github.com/hanzozt/sdk-golang/zt/edge/posture"
 	"github.com/hanzozt/transport/v2"
+	"github.com/michaelquigley/pfxlog"
 )
 
 // CtrlClient is a stateful version of ZitiEdgeClient that simplifies operations

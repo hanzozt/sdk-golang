@@ -55,7 +55,7 @@ func main() {
 	credentials.CaPool = caPool
 
 	cfg := &zt.Config{
-		ZtAPI: *hanzoztURL + "/edge/client/v1",
+		ZtAPI:       *hanzoztURL + "/edge/client/v1",
 		Credentials: credentials,
 	}
 	ctx, err := zt.NewContext(cfg)

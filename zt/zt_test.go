@@ -4,10 +4,10 @@ import (
 	"fmt"
 	"testing"
 
-	"github.com/kataras/go-events"
 	"github.com/hanzozt/edge-api/rest_model"
 	"github.com/hanzozt/sdk-golang/zt/edge"
 	"github.com/hanzozt/sdk-golang/zt/edge/posture"
+	"github.com/kataras/go-events"
 	cmap "github.com/orcaman/concurrent-map/v2"
 	"github.com/stretchr/testify/assert"
 )

@@ -45,11 +45,11 @@ import (
 	"github.com/Jeffail/gabs"
 	"github.com/fullsailor/pkcs7"
 	"github.com/golang-jwt/jwt/v5"
-	"github.com/michaelquigley/pfxlog"
 	nfpem "github.com/hanzozt/foundation/v2/pem"
 	nfx509 "github.com/hanzozt/foundation/v2/x509"
 	"github.com/hanzozt/identity"
 	"github.com/hanzozt/identity/certtools"
+	"github.com/michaelquigley/pfxlog"
 	"github.com/pkg/errors"
 )
 

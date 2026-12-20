@@ -2,8 +2,8 @@ package xgress
 
 import (
 	"fmt"
-	"github.com/michaelquigley/pfxlog"
 	"github.com/hanzozt/foundation/v2/goroutines"
+	"github.com/michaelquigley/pfxlog"
 	"github.com/sirupsen/logrus"
 	"runtime/debug"
 	"time"

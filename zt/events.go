@@ -17,9 +17,9 @@
 package zt
 
 import (
-	"github.com/kataras/go-events"
 	"github.com/hanzozt/edge-api/rest_model"
 	edge_apis "github.com/hanzozt/sdk-golang/edge-apis"
+	"github.com/kataras/go-events"
 )
 
 const (

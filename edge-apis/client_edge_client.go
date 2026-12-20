@@ -9,7 +9,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/michaelquigley/pfxlog"
 	"github.com/hanzozt/edge-api/rest_client_api_client"
 	clientAuth "github.com/hanzozt/edge-api/rest_client_api_client/authentication"
 	clientControllers "github.com/hanzozt/edge-api/rest_client_api_client/controllers"
@@ -18,6 +17,7 @@ import (
 	"github.com/hanzozt/edge-api/rest_model"
 	"github.com/hanzozt/edge-api/rest_util"
 	"github.com/hanzozt/foundation/v2/stringz"
+	"github.com/michaelquigley/pfxlog"
 	"github.com/zitadel/oidc/v3/pkg/oidc"
 )
 

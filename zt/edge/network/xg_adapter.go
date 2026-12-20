@@ -6,11 +6,11 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/michaelquigley/pfxlog"
 	"github.com/hanzozt/channel/v4"
 	"github.com/hanzozt/sdk-golang/edgexg"
 	"github.com/hanzozt/sdk-golang/xgress"
 	"github.com/hanzozt/sdk-golang/zt/edge"
+	"github.com/michaelquigley/pfxlog"
 	"github.com/sirupsen/logrus"
 )
 
