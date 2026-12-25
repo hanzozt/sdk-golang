@@ -30,8 +30,8 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/hanzozt/sdk-golang/inspect"
 	"github.com/hanzozt/sdk-golang/edgexg"
+	"github.com/hanzozt/sdk-golang/inspect"
 	"github.com/hanzozt/sdk-golang/xgress"
 
 	"github.com/hanzozt/channel/v4"
