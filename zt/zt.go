@@ -878,23 +878,56 @@ func (context *ContextImpl) RefreshService(serviceName string) (*rest_model.Serv
 	return serviceDetail, nil
 }
 
-// updateTokenOnAllErs synchronously propagates API session tokens to all connected edge routers.
-// Collects and returns any router update failures as a combined error rather than logging
-// them individually. This enables callers to determine if token propagation was successful
-// across the entire router connection pool.
-func (context *ContextImpl) updateTokenOnAllErs(apiSession apis.ApiSession) error {
-	var routerErrors []error
-	if apiSession.RequiresRouterTokenUpdate() {
-		for tpl := range context.routerConnections.IterBuffered() {
-			erConn := tpl.Val
-			erKey := tpl.Key
+// tokenRetries are the waits before an edge router that refused a token, or did
+// not answer, is given it again. A router closes its connection once the token
+// it holds ends, so the retries come before that.
+var tokenRetries = []time.Duration{time.Second, 2 * time.Second, 4 * time.Second}
 
-			if err := erConn.UpdateToken(apiSession.GetToken(), 10*time.Second); err != nil {
-				routerError := fmt.Errorf("failed to update token on ER %s: %w", erKey, err)
-				routerErrors = append(routerErrors, routerError)
-			}
-		}
+// renewalLead is how long before an API session ends it is renewed.
+const renewalLead = time.Minute
+
+// renewAt is when to renew a session that ends at expires: renewalLead before
+// that, or half way there when less than twice that is left.
+func renewAt(expires time.Time) time.Time {
+	return expires.Add(-min(renewalLead, max(time.Until(expires)/2, 0)))
+}
+
+// updateTokenOnAllErs gives every connected edge router the API session token,
+// all of them at once, and returns when each has it or has used its retries.
+//
+// Legacy API session tokens do not require an explicit update to the router.
+func (context *ContextImpl) updateTokenOnAllErs(apiSession apis.ApiSession) error {
+	if !apiSession.RequiresRouterTokenUpdate() {
+		return nil
 	}
+
+	var mu sync.Mutex
+	var routerErrors []error
+	var routers sync.WaitGroup
+	for tpl := range context.routerConnections.IterBuffered() {
+		routers.Add(1)
+		go func(key string, conn edge.RouterConn) {
+			defer routers.Done()
+			err := conn.UpdateToken(apiSession.GetToken(), 10*time.Second)
+			for _, wait := range tokenRetries {
+				if err == nil || conn.IsClosed() {
+					break
+				}
+				select {
+				case <-context.closeNotify:
+					return
+				case <-time.After(wait):
+				}
+				err = conn.UpdateToken(apiSession.GetToken(), 10*time.Second)
+			}
+			if err != nil {
+				mu.Lock()
+				defer mu.Unlock()
+				routerErrors = append(routerErrors, fmt.Errorf("failed to update token on ER %s: %w", key, err))
+			}
+		}(tpl.Key, tpl.Val)
+	}
+	routers.Wait()
 
 	return errors.Join(routerErrors...)
 }
@@ -951,7 +984,7 @@ func (context *ContextImpl) runRefreshes() {
 	refreshAt := time.Now().Add(30 * time.Second)
 
 	if currentApiSession := context.CtrlClt.GetCurrentApiSession(); currentApiSession != nil && currentApiSession.GetExpiresAt() != nil {
-		refreshAt = (*currentApiSession.GetExpiresAt()).Add(-10 * time.Second)
+		refreshAt = renewAt(*currentApiSession.GetExpiresAt())
 	}
 
 	for {
@@ -979,7 +1012,7 @@ func (context *ContextImpl) runRefreshes() {
 				refreshAt = time.Now().Add(5 * time.Second)
 			} else {
 				exp := newApiSession.GetExpiresAt()
-				refreshAt = exp.Add(-10 * time.Second)
+				refreshAt = renewAt(*exp)
 				log.Debugf("apiSession refreshed, new expiration[%s]", *exp)
 
 				updateErr := context.updateTokenOnAllErs(newApiSession)
