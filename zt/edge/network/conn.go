@@ -31,6 +31,7 @@ import (
 	"time"
 
 	"github.com/hanzozt/sdk-golang/inspect"
+	"github.com/hanzozt/sdk-golang/edgexg"
 	"github.com/hanzozt/sdk-golang/xgress"
 
 	"github.com/hanzozt/channel/v4"
@@ -240,19 +241,24 @@ func (conn *edgeConn) Write(data []byte) (int, error) {
 }
 
 func (conn *edgeConn) CloseWrite() error {
-	if conn.sentFIN.CompareAndSwap(false, true) {
-		headers := channel.Headers{}
-		headers.PutUint32Header(edge.FlagsHeader, edge.FIN)
-		_, err := conn.WriteTraced(nil, nil, headers)
+	if !conn.sentFIN.CompareAndSwap(false, true) {
+		return nil
+	}
 
-		if conn.xgCircuit != nil {
-			conn.xgCircuit.xg.CloseRxTimeout()
-		}
-
+	if circuit := conn.xgCircuit; circuit != nil {
+		// The end of this side travels in the stream, behind the data still
+		// under way. The stream's own end-of-file flag would end both sides.
+		conn.Lock()
+		defer conn.Unlock()
+		fin := binary.LittleEndian.AppendUint32(nil, edge.FIN)
+		_, err := circuit.writeAdapter.WriteToXgress(nil, map[uint8][]byte{edgexg.PayloadFlagsHeader: fin})
 		return err
 	}
 
-	return nil
+	headers := channel.Headers{}
+	headers.PutUint32Header(edge.FlagsHeader, edge.FIN)
+	_, err := conn.WriteTraced(nil, nil, headers)
+	return err
 }
 
 func (conn *edgeConn) Inspect() string {
