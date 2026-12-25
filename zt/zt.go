@@ -1364,7 +1364,7 @@ func (context *ContextImpl) DialWithOptions(serviceName string, options *DialOpt
 	}
 
 	pfxlog.Logger().WithField("sessionId", *session.ID).WithField("sessionToken", session.Token).Debug("connecting with session")
-	conn, err := context.dialSession(svc, session, edgeDialOptions)
+	conn, err := context.dialWhenRouted(svc, session, edgeDialOptions)
 	if err == nil {
 		return conn, nil
 	}
@@ -1382,7 +1382,7 @@ func (context *ContextImpl) DialWithOptions(serviceName string, options *DialOpt
 	}
 
 	// retry with new session
-	conn, err = context.dialSession(svc, session, edgeDialOptions)
+	conn, err = context.dialWhenRouted(svc, session, edgeDialOptions)
 	if err == nil {
 		return conn, nil
 	}
@@ -1473,6 +1473,27 @@ func (context *ContextImpl) dialSession(service *rest_model.ServiceDetail, sessi
 	return edgeConnFactory.Connect(service, session, options, context.getXgressEnv)
 }
 
+// errNoRouter says that a session has no edge router that can be reached now.
+var errNoRouter = errors.New("no edge router can be reached")
+
+// dialWhenRouted dials, and while no edge router can be reached dials again,
+// further apart each time, until the connect timeout has passed. A router that
+// is connecting to its controller is listed without an address for a moment.
+func (context *ContextImpl) dialWhenRouted(service *rest_model.ServiceDetail, session *rest_model.SessionDetail, options *edge.DialOptions) (edge.Conn, error) {
+	deadline := time.Now().Add(options.GetConnectTimeout())
+	for wait := 50 * time.Millisecond; ; wait = min(2*wait, time.Second) {
+		conn, err := context.dialSession(service, session, options)
+		if !errors.Is(err, errNoRouter) || time.Until(deadline) <= wait {
+			return conn, err
+		}
+		select {
+		case <-context.closeNotify:
+			return nil, err
+		case <-time.After(wait):
+		}
+	}
+}
+
 func (context *ContextImpl) ensureApiSession() error {
 	if context.CtrlClt.GetCurrentApiSession() == nil {
 		if err := context.Authenticate(); err != nil {
@@ -1543,72 +1564,101 @@ func (context *ContextImpl) listenSession(service *rest_model.ServiceDetail, opt
 func (context *ContextImpl) getEdgeRouterConn(session *rest_model.SessionDetail, options edge.ConnOptions) (edge.RouterConn, error) {
 	logger := pfxlog.Logger().WithField("sessionId", *session.ID)
 
-	if len(session.EdgeRouters) == 0 {
-		if refreshedSession, err := context.refreshSession(session); err != nil {
+	held, addresses := context.routersOf(session)
+
+	// an answer that names nothing to dial is not worth keeping: ask once more
+	if held == nil && len(addresses) == 0 {
+		refreshed, err := context.refreshSession(session)
+		if err != nil {
 			target := &rest_session.DetailSessionNotFound{}
 			if errors.As(err, &target) {
-				sessionKey := fmt.Sprintf("%s:%s", session.Service.ID, *session.Type)
-				context.sessions.Remove(sessionKey)
+				context.forgetSession(session)
 			}
-
 			return nil, fmt.Errorf("no edge routers available, refresh errored: %v", err)
-		} else {
-			if len(refreshedSession.EdgeRouters) == 0 {
-				return nil, errors.New("no edge routers available, refresh yielded no new edge routers")
-			}
-
-			session = refreshedSession
 		}
-	}
-
-	// go through connected routers first
-	bestLatency := time.Duration(math.MaxInt64)
-	var bestER edge.RouterConn
-	var unconnected []*rest_model.SessionEdgeRouter
-	for _, edgeRouter := range session.EdgeRouters {
-		for _, addr := range edgeRouter.SupportedProtocols {
-			if er, found := context.routerConnections.Get(addr); found {
-				h := context.metrics.Histogram("latency." + addr).(metrics2.Histogram)
-				if h.Mean() < float64(bestLatency) {
-					bestLatency = time.Duration(int64(h.Mean()))
-					bestER = er
-				}
-			} else {
-				unconnected = append(unconnected, edgeRouter)
-			}
+		if held, addresses = context.routersOf(refreshed); held == nil && len(addresses) == 0 {
+			context.forgetSession(refreshed)
+			return nil, fmt.Errorf("the session lists no edge router to dial: %w", errNoRouter)
 		}
 	}
 
 	var ch chan *edgeRouterConnResult
-	if bestER == nil {
-		ch = make(chan *edgeRouterConnResult, len(unconnected))
+	if held == nil {
+		ch = make(chan *edgeRouterConnResult, len(addresses))
 	}
 
-	for _, edgeRouter := range unconnected {
-		for _, addr := range edgeRouter.SupportedProtocols {
-			if context.options.isEdgeRouterUrlAccepted(addr) {
-				go context.handleConnectEdgeRouter(*edgeRouter.Name, addr, ch)
-			}
-		}
+	for _, a := range addresses {
+		go context.handleConnectEdgeRouter(a.router, a.address, ch)
 	}
 
-	if bestER != nil {
-		logger.Debugf("selected router[%s@%s] for best latency(%d ms)",
-			bestER.GetRouterName(), bestER.Key(), bestLatency.Milliseconds())
-		return bestER, nil
+	if held != nil {
+		logger.Debugf("selected router[%s@%s] for best latency", held.GetRouterName(), held.Key())
+		return held, nil
 	}
 
 	timeout := time.After(options.GetConnectTimeout())
-	for {
+	for pending := len(addresses); ; {
 		select {
 		case f := <-ch:
 			if f.routerConnection != nil {
 				logger.Debugf("using edgeRouter[%s]", f.routerConnection.Key())
 				return f.routerConnection, nil
 			}
+			if pending--; pending == 0 {
+				return nil, fmt.Errorf("every edge router failed, the last with %v: %w", f.err, errNoRouter)
+			}
 		case <-timeout:
 			return nil, errors.New("no edge routers connected in time")
 		}
+	}
+}
+
+// routerAddress is one address at which a router of a session can be dialed.
+type routerAddress struct{ router, address string }
+
+// routersOf returns the best connection held to one of the session's routers,
+// and the addresses its other routers can be dialed at. A held connection
+// serves even when the session lists no address for its router.
+func (context *ContextImpl) routersOf(session *rest_model.SessionDetail) (edge.RouterConn, []routerAddress) {
+	best := math.MaxFloat64
+	var held edge.RouterConn
+	var addresses []routerAddress
+	consider := func(key string, conn edge.RouterConn) {
+		if conn.IsClosed() {
+			return
+		}
+		if mean := context.metrics.Histogram("latency." + key).(metrics2.Histogram).Mean(); mean < best {
+			best, held = mean, conn
+		}
+	}
+	named := map[string]bool{}
+	for _, router := range session.EdgeRouters {
+		if router.Name == nil {
+			continue
+		}
+		named[*router.Name] = true
+		for _, address := range router.SupportedProtocols {
+			if conn, found := context.routerConnections.Get(address); found && !conn.IsClosed() {
+				consider(address, conn)
+			} else if context.options.isEdgeRouterUrlAccepted(address) {
+				addresses = append(addresses, routerAddress{*router.Name, address})
+			}
+		}
+	}
+	if held == nil {
+		for entry := range context.routerConnections.IterBuffered() {
+			if named[entry.Val.GetRouterName()] {
+				consider(entry.Key, entry.Val)
+			}
+		}
+	}
+	return held, addresses
+}
+
+// forgetSession drops a cached session, so that the next dial asks for one.
+func (context *ContextImpl) forgetSession(session *rest_model.SessionDetail) {
+	if session.ServiceID != nil && session.Type != nil {
+		context.sessions.Remove(fmt.Sprintf("%s:%s", *session.ServiceID, *session.Type))
 	}
 }
 
