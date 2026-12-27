@@ -55,7 +55,7 @@ import (
 	"github.com/hanzozt/edge-api/rest_model"
 	"github.com/hanzozt/foundation/v2/versions"
 	"github.com/hanzozt/identity"
-	"github.com/hanzozt/metrics"
+	"github.com/hanzozt/channel/v4/metrics"
 	"github.com/hanzozt/sdk-golang/zt/edge"
 	"github.com/hanzozt/sdk-golang/zt/edge/network"
 	"github.com/hanzozt/sdk-golang/zt/signing"

@@ -12,11 +12,10 @@ require (
 	github.com/go-resty/resty/v2 v2.17.1
 	github.com/golang-jwt/jwt/v5 v5.3.1
 	github.com/google/uuid v1.6.0
-	github.com/hanzozt/channel/v4 v4.3.10
+	github.com/hanzozt/channel/v4 v4.3.12
 	github.com/hanzozt/edge-api v0.27.7
 	github.com/hanzozt/foundation/v2 v2.0.92
-	github.com/hanzozt/identity v1.0.129
-	github.com/hanzozt/metrics v1.4.6
+	github.com/hanzozt/identity v1.0.130
 	github.com/hanzozt/secretstream v0.1.51
 	github.com/hanzozt/transport/v2 v2.0.216
 	github.com/kataras/go-events v0.0.3
@@ -33,7 +32,6 @@ require (
 	go.mozilla.org/pkcs7 v0.9.0
 	golang.org/x/oauth2 v0.35.0
 	golang.org/x/sys v0.47.0
-	google.golang.org/protobuf v1.36.11
 )
 
 require (
@@ -74,7 +72,6 @@ require (
 	github.com/miekg/pkcs11 v1.1.1 // indirect
 	github.com/muhlemmer/gu v0.3.1 // indirect
 	github.com/oklog/ulid v1.3.1 // indirect
-	github.com/parallaxsecond/parsec-client-go v0.0.0-20221025095442-f0a77d263cf9 // indirect
 	github.com/pmezard/go-difflib v1.0.0 // indirect
 	github.com/power-devops/perfstat v0.0.0-20210106213030-5aafc221ea8c // indirect
 	github.com/shoenig/go-m1cpu v0.1.6 // indirect

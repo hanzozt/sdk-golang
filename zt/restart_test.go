@@ -20,7 +20,7 @@ import (
 	"github.com/hanzozt/edge-api/rest_client_api_client/service"
 	"github.com/hanzozt/edge-api/rest_model"
 	"github.com/hanzozt/identity"
-	"github.com/hanzozt/metrics"
+	"github.com/hanzozt/channel/v4/metrics"
 	edgeapis "github.com/hanzozt/sdk-golang/edge-apis"
 	"github.com/hanzozt/sdk-golang/zt/edge"
 	"github.com/hanzozt/transport/v2"

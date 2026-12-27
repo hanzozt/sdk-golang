@@ -1,7 +1,7 @@
 package xgress
 
 import (
-	"github.com/hanzozt/metrics"
+	"github.com/hanzozt/channel/v4/metrics"
 	"sync/atomic"
 	"time"
 )

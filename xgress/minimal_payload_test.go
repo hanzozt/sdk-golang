@@ -6,7 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"github.com/hanzozt/channel/v4"
-	"github.com/hanzozt/metrics"
+	"github.com/hanzozt/channel/v4/metrics"
 	"github.com/michaelquigley/pfxlog"
 	cmap "github.com/orcaman/concurrent-map/v2"
 	metrics2 "github.com/rcrowley/go-metrics"

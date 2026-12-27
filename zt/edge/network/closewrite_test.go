@@ -8,7 +8,7 @@ import (
 	"time"
 
 	"github.com/hanzozt/channel/v4"
-	"github.com/hanzozt/metrics"
+	"github.com/hanzozt/channel/v4/metrics"
 	"github.com/hanzozt/sdk-golang/edgexg"
 	"github.com/hanzozt/sdk-golang/xgress"
 	"github.com/hanzozt/sdk-golang/zt/edge"

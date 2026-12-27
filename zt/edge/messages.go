@@ -24,6 +24,7 @@ import (
 
 	"github.com/go-openapi/strfmt"
 	"github.com/hanzozt/channel/v4"
+	"github.com/hanzozt/channel/v4/codec"
 	"github.com/hanzozt/edge-api/rest_model"
 	"github.com/hanzozt/foundation/v2/stringz"
 	"github.com/hanzozt/foundation/v2/uuidz"
@@ -32,8 +33,6 @@ import (
 	"github.com/michaelquigley/pfxlog"
 	"github.com/pkg/errors"
 	"github.com/sirupsen/logrus"
-	"google.golang.org/protobuf/proto"
-	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
 const (
@@ -402,7 +401,7 @@ func NewPostureResponsesMsg(responses []rest_model.PostureResponseCreate) *chann
 		protoResponses.Responses = append(protoResponses.Responses, curResponses...)
 	}
 
-	b, _ := proto.Marshal(protoResponses)
+	b, _ := codec.Marshal(protoResponses)
 	message := channel.NewMessage(ContentTypePostureResponse, b)
 
 	return message
@@ -458,7 +457,7 @@ func postureResponseRestModelToProtos(response rest_model.PostureResponseCreate)
 			protoResponses = append(protoResponses, &edge_client_pb.PostureResponse{
 				Type: &edge_client_pb.PostureResponse_Woken_{
 					Woken: &edge_client_pb.PostureResponse_Woken{
-						Time: timestamppb.Now(),
+						Time: codec.TimestampNow(),
 					},
 				},
 			})
@@ -467,7 +466,7 @@ func postureResponseRestModelToProtos(response rest_model.PostureResponseCreate)
 			protoResponses = append(protoResponses, &edge_client_pb.PostureResponse{
 				Type: &edge_client_pb.PostureResponse_Unlocked_{
 					Unlocked: &edge_client_pb.PostureResponse_Unlocked{
-						Time: timestamppb.Now(),
+						Time: codec.TimestampNow(),
 					},
 				},
 			})

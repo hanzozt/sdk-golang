@@ -10,7 +10,7 @@ import (
 	"time"
 
 	"github.com/hanzozt/edge-api/rest_model"
-	"github.com/hanzozt/metrics"
+	"github.com/hanzozt/channel/v4/metrics"
 	edgeApis "github.com/hanzozt/sdk-golang/edge-apis"
 	"github.com/hanzozt/sdk-golang/zt/edge"
 	cmap "github.com/orcaman/concurrent-map/v2"

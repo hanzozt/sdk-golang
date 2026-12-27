@@ -3,7 +3,7 @@ package network
 import (
 	"fmt"
 	"github.com/hanzozt/channel/v4"
-	"github.com/hanzozt/metrics"
+	"github.com/hanzozt/channel/v4/metrics"
 	"sort"
 	"strings"
 	"sync/atomic"
