@@ -107,6 +107,11 @@ type TlsAwareHttpTransport struct {
 // NewTlsAwareHttpTransport creates a TlsAwareHttpTransport with default HTTP/2 and TLS settings.
 func NewTlsAwareHttpTransport(cfg *ComponentsConfig) *TlsAwareHttpTransport {
 	tlsClientConfig, _ := rest_util.NewTlsConfig()
+	if tlsClientConfig == nil {
+		tlsClientConfig = &tls.Config{}
+	}
+	tlsClientConfig.MinVersion = tls.VersionTLS13
+	tlsClientConfig.CurvePreferences = []tls.CurveID{tls.MLKEM1024, tls.X25519MLKEM768}
 
 	authAwareTransport := &TlsAwareHttpTransport{
 		&http.Transport{
