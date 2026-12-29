@@ -1,6 +1,6 @@
 module github.com/hanzozt/sdk-golang
 
-go 1.27.1
+go 1.27.5
 
 require (
 	github.com/Jeffail/gabs v1.4.0
