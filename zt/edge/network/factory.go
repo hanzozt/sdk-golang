@@ -18,6 +18,7 @@ package network
 
 import (
 	"fmt"
+	"sync/atomic"
 	"time"
 
 	"github.com/hanzozt/sdk-golang/xgress"
@@ -35,11 +36,12 @@ type RouterConnOwner interface {
 }
 
 type routerConn struct {
-	routerName string
-	key        string
-	ch         edge.SdkChannel
-	mux        edge.ConnMux[any]
-	owner      RouterConnOwner
+	admissionUntil atomic.Pointer[time.Time]
+	routerName     string
+	key            string
+	ch             edge.SdkChannel
+	mux            edge.ConnMux[any]
+	owner          RouterConnOwner
 }
 
 func (conn *routerConn) GetBoolHeader(key int32) bool {
@@ -79,6 +81,7 @@ func (conn *routerConn) BindChannel(binding channel.Binding) error {
 		conn.ch = edge.NewSingleSdkChannel(binding.GetChannel())
 	}
 
+	binding.AddReceiveHandlerF(edge.ContentTypeAdmissionDrain, conn.handleAdmissionDrain)
 	binding.AddReceiveHandlerF(edge.ContentTypeDial, conn.mux.HandleReceive)
 	binding.AddReceiveHandlerF(edge.ContentTypeStateClosed, conn.mux.HandleReceive)
 	binding.AddReceiveHandlerF(edge.ContentTypeTraceRoute, conn.mux.HandleReceive)
@@ -238,4 +241,24 @@ func (conn *routerConn) Close() error {
 
 func (conn *routerConn) IsClosed() bool {
 	return conn.ch.GetChannel().IsClosed()
+}
+
+// The receive handler belongs to one authenticated router channel. The wire
+// carries no router selector, expiry, user identity or replacement address.
+func (conn *routerConn) handleAdmissionDrain(msg *channel.Message, _ channel.Channel) {
+	if msg.ContentType != edge.ContentTypeAdmissionDrain || len(msg.Body) != 0 {
+		return
+	}
+	if _, ok := msg.Headers[edge.ConnIdHeader]; ok {
+		return
+	}
+	until := time.Now().Add(edge.AdmissionDrainWindow)
+	conn.admissionUntil.CompareAndSwap(nil, &until)
+}
+
+// AdmissionDraining is deliberately optional on RouterConn so older channel
+// implementations and existing listeners keep their original behavior.
+func (conn *routerConn) AdmissionDraining() bool {
+	until := conn.admissionUntil.Load()
+	return until != nil && time.Now().Before(*until)
 }

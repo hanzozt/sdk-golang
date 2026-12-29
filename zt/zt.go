@@ -1655,13 +1655,19 @@ type routerAddress struct{ router, address string }
 func (context *ContextImpl) routersOf(session *rest_model.SessionDetail) (edge.RouterConn, []routerAddress) {
 	best := math.MaxFloat64
 	var held edge.RouterConn
+	heldDraining := false
 	var addresses []routerAddress
 	consider := func(key string, conn edge.RouterConn) {
 		if conn.IsClosed() {
 			return
 		}
-		if mean := context.metrics.Histogram("latency." + key).(metrics2.Histogram).Mean(); mean < best {
-			best, held = mean, conn
+		// Prefer a reachable alternative already admitted by this session.
+		// Keep the last held router available, including during mixed upgrades.
+		drain, ok := conn.(interface{ AdmissionDraining() bool })
+		draining := ok && drain.AdmissionDraining()
+		mean := context.metrics.Histogram("latency." + key).(metrics2.Histogram).Mean()
+		if (heldDraining && !draining) || ((held == nil || draining == heldDraining) && mean < best) {
+			best, held, heldDraining = mean, conn, draining
 		}
 	}
 	named := map[string]bool{}
@@ -1755,7 +1761,8 @@ func (context *ContextImpl) connectEdgeRouter(routerName, ingressUrl string) *ed
 		Identity: identity.NewIdentity(id),
 		Endpoint: ingAddr,
 		Headers: map[int32][]byte{
-			edge.SessionTokenHeader: context.CtrlClt.GetCurrentApiSession().GetToken(),
+			edge.SessionTokenHeader:           context.CtrlClt.GetCurrentApiSession().GetToken(),
+			edge.SupportsAdmissionDrainHeader: {1},
 		},
 		TransportConfig: map[interface{}]interface{}{},
 	}
