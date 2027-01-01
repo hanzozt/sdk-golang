@@ -308,9 +308,9 @@ func enrollUpdb(username, password string, token *zt.EnrollmentClaims, caPool *x
 	caPool = useSystemCasIfEmpty(caPool)
 	client := http.Client{
 		Transport: &http.Transport{
-			TLSClientConfig: &tls.Config{
+			TLSClientConfig: identity.EnforceStrictPQ(&tls.Config{
 				RootCAs: caPool,
-			},
+			}),
 			Proxy: http.ProxyFromEnvironment,
 		},
 	}
@@ -370,9 +370,9 @@ func enrollOTT(token *zt.EnrollmentClaims, cfg *zt.Config, caPool *x509.CertPool
 	caPool = useSystemCasIfEmpty(caPool)
 	client := http.Client{
 		Transport: &http.Transport{
-			TLSClientConfig: &tls.Config{
+			TLSClientConfig: identity.EnforceStrictPQ(&tls.Config{
 				RootCAs: caPool,
-			},
+			}),
 			Proxy: http.ProxyFromEnvironment,
 		},
 	}
@@ -451,10 +451,10 @@ func enrollCA(token *zt.EnrollmentClaims, cfg *zt.Config, caPool *x509.CertPool)
 		caPool = useSystemCasIfEmpty(caPool)
 		client := http.Client{
 			Transport: &http.Transport{
-				TLSClientConfig: &tls.Config{
+				TLSClientConfig: identity.EnforceStrictPQ(&tls.Config{
 					RootCAs:      caPool,
 					Certificates: []tls.Certificate{*clientCert},
-				},
+				}),
 				Proxy: http.ProxyFromEnvironment,
 			},
 		}
@@ -487,10 +487,10 @@ func enrollCAAuto(enFlags EnrollmentFlags, cfg *zt.Config, caPool *x509.CertPool
 		caPool = useSystemCasIfEmpty(caPool)
 		client := http.Client{
 			Transport: &http.Transport{
-				TLSClientConfig: &tls.Config{
+				TLSClientConfig: identity.EnforceStrictPQ(&tls.Config{
 					RootCAs:      caPool,
 					Certificates: []tls.Certificate{*clientCert},
-				},
+				}),
 				Proxy: http.ProxyFromEnvironment,
 			},
 		}
@@ -537,7 +537,7 @@ func enrollCAAuto(enFlags EnrollmentFlags, cfg *zt.Config, caPool *x509.CertPool
 
 func FetchServerCert(urlRoot string) (*x509.Certificate, error) {
 	tr := &http.Transport{
-		TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
+		TLSClientConfig: identity.EnforceStrictPQ(&tls.Config{InsecureSkipVerify: true}),
 		Proxy:           http.ProxyFromEnvironment,
 	}
 	client := &http.Client{Transport: tr}
@@ -573,7 +573,7 @@ func FetchCertificates(urlRoot string, rootCaPool *x509.CertPool) []*x509.Certif
 
 	httpClient := &http.Client{
 		Transport: &http.Transport{
-			TLSClientConfig: &tls.Config{RootCAs: rootCaPool},
+			TLSClientConfig: identity.EnforceStrictPQ(&tls.Config{RootCAs: rootCaPool}),
 			Proxy:           http.ProxyFromEnvironment,
 		},
 	}
