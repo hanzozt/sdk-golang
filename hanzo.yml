@@ -1,0 +1,7 @@
+test:
+  - name: build
+    run: |
+      set -e
+      go build ./...
+      go vet -p 2 . ./zt ./edge-apis
+      go test -p 2 -race ./...
