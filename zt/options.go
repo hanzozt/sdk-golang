@@ -1,6 +1,7 @@
 package zt
 
 import (
+	"context"
 	"github.com/hanzozt/edge-api/rest_model"
 	"time"
 )
@@ -51,6 +52,9 @@ var DefaultOptions = &Options{
 }
 
 type DialOptions struct {
+	// Context, when set, ends the dial when it is done.
+	Context context.Context
+
 	ConnectTimeout  time.Duration
 	Identity        string
 	AppData         []byte

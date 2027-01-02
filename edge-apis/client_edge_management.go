@@ -93,7 +93,7 @@ type ZitiEdgeManagement struct {
 	// oidcDynamicallyEnabled will cause the client to check the controller for OIDC support and use if possible as long as useOidc was not explicitly set
 	oidcDynamicallyEnabled bool //currently defaults false till HA release
 
-	versionOnce sync.Once
+	versionLock sync.Mutex
 	versionInfo *rest_model.Version
 
 	TotpCodeProvider    TotpCodeProvider
@@ -127,12 +127,14 @@ func (self *ZitiEdgeManagement) ListControllers() (*rest_model.ControllersList, 
 }
 
 func (self *ZitiEdgeManagement) Authenticate(credentials Credentials, configTypes []string, httpClient *http.Client) (ApiSession, error) {
-	self.doOnceCacheVersionInfo()
 	useOidc := false
 
 	if self.useOidcExplicitlySet {
 		useOidc = self.useOidc
 	} else if self.oidcDynamicallyEnabled {
+		if err := self.loadVersion(); err != nil {
+			return nil, err
+		}
 		useOidc = self.ControllerSupportsOidc()
 	}
 
@@ -258,16 +260,32 @@ func (self *ZitiEdgeManagement) ControllerSupportsOidc() bool {
 	return false
 }
 
-// doOnceCacheVersionInfo caches the controller version information including capabilities on first call.
-// Subsequent calls are no-ops due to sync.Once synchronization.
+// loadVersion asks the controller once for its version and capabilities, and
+// caches them when it answers.
+func (self *ZitiEdgeManagement) loadVersion() error {
+	self.versionLock.Lock()
+	defer self.versionLock.Unlock()
+
+	if self.versionInfo != nil {
+		return nil
+	}
+
+	resp, err := self.Informational.ListVersion(manInfo.NewListVersionParams())
+	if err != nil {
+		return fmt.Errorf("failed to load controller information: %w", err)
+	}
+	self.versionInfo = resp.Payload.Data
+	return nil
+}
+
+// doOnceCacheVersionInfo repeats loadVersion until the controller answers.
 func (self *ZitiEdgeManagement) doOnceCacheVersionInfo() {
-	self.versionOnce.Do(func() {
-		versionParams := manInfo.NewListVersionParams()
-
-		versionResp, _ := self.Informational.ListVersion(versionParams)
-
-		if versionResp != nil {
-			self.versionInfo = versionResp.Payload.Data
+	for {
+		err := self.loadVersion()
+		if err == nil {
+			return
 		}
-	})
+		pfxlog.Logger().WithError(err).Error("trying again in 5s")
+		time.Sleep(5 * time.Second)
+	}
 }

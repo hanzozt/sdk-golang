@@ -304,7 +304,7 @@ func (self *CtrlClient) GetIdentity() (identity.Identity, error) {
 		err := self.EnsureApiSessionCertificate()
 
 		if err != nil {
-			return nil, fmt.Errorf("could not ensure an API Session certificate is available: %v", err)
+			return nil, fmt.Errorf("could not ensure an API Session certificate is available: %w", err)
 		}
 	}
 

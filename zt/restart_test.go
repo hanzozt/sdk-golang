@@ -64,6 +64,8 @@ func (c *ctrl) serve(w http.ResponseWriter, r *http.Request) {
 	}
 
 	switch {
+	case path == "/version":
+		c.reply(w, http.StatusOK, map[string]any{})
 	case r.Method == http.MethodPost && path == "/sessions":
 		c.reply(w, http.StatusCreated, c.session())
 	case r.Method == http.MethodGet && strings.HasPrefix(path, "/sessions/"):
@@ -189,6 +191,8 @@ type router struct {
 	addr  transport.Address
 	url   string
 	binds chan struct{}
+	// startOver tells the host of the last bind to drop its session
+	startOver atomic.Value
 
 	sync.Mutex
 	ln  channel.UnderlayListener
@@ -239,6 +243,11 @@ func (r *router) bind(b channel.Binding) error {
 	b.AddTypedReceiveHandler(&latency.LatencyHandler{})
 	b.AddReceiveHandlerF(edge.ContentTypeBind, func(m *channel.Message, ch channel.Channel) {
 		connId, _ := m.GetUint32Header(edge.ConnIdHeader)
+		r.startOver.Store(func() {
+			closed := edge.NewStateClosedMsg(connId, "")
+			edge.Error{Message: "session removed", RetryHint: edge.RetryStartOver}.ApplyToMsg(closed)
+			_ = ch.Send(closed)
+		})
 		reply := edge.NewStateConnectedMsg(connId)
 		reply.ReplyTo(m)
 		if err := ch.Send(reply); err == nil {

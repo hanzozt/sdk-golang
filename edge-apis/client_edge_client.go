@@ -80,7 +80,7 @@ func NewClientApiClientWithConfig(config *ApiClientConfig) *ClientApiClient {
 	ret.API = &api
 	ret.AuthEnabledApi = &api
 
-	go api.doOnceCacheVersionInfo()
+	go func() { _ = api.loadVersion() }() // warms the cache
 
 	return ret
 }
@@ -101,7 +101,7 @@ type ZitiEdgeClient struct {
 	oidcDynamicallyEnabled bool //currently defaults false till HA release
 
 	versionInfo *rest_model.Version
-	versionOnce sync.Once
+	versionLock sync.Mutex
 
 	TotpCodeProvider    TotpCodeProvider
 	ClientTransportPool ClientTransportPool
@@ -134,12 +134,14 @@ func (self *ZitiEdgeClient) ListControllers() (*rest_model.ControllersList, erro
 }
 
 func (self *ZitiEdgeClient) Authenticate(credentials Credentials, configTypesOverrides []string, httpClient *http.Client) (ApiSession, error) {
-	self.doOnceCacheVersionInfo()
 	useOidc := false
 
 	if self.useOidcExplicitlySet {
 		useOidc = self.useOidc
 	} else if self.oidcDynamicallyEnabled {
+		if err := self.loadVersion(); err != nil {
+			return nil, err
+		}
 		useOidc = self.ControllerSupportsOidc()
 	}
 
@@ -264,22 +266,32 @@ func (self *ZitiEdgeClient) ControllerSupportsOidc() bool {
 	return false
 }
 
-// doOnceCacheVersionInfo caches the controller version information including capabilities on first call.
-// Subsequent calls are no-ops due to sync.Once synchronization.
-func (self *ZitiEdgeClient) doOnceCacheVersionInfo() {
-	self.versionOnce.Do(func() {
-		for {
-			versionParams := clientInfo.NewListVersionParams()
+// loadVersion asks the controller once for its version and capabilities, and
+// caches them when it answers.
+func (self *ZitiEdgeClient) loadVersion() error {
+	self.versionLock.Lock()
+	defer self.versionLock.Unlock()
 
-			versionResp, err := self.Informational.ListVersion(versionParams)
-			if versionResp != nil && err == nil {
-				self.versionInfo = versionResp.Payload.Data
-				return
-			}
-			if err != nil {
-				pfxlog.Logger().WithError(err).Error("failed to load controller information, trying again in 5s")
-			}
-			time.Sleep(5 * time.Second)
+	if self.versionInfo != nil {
+		return nil
+	}
+
+	resp, err := self.Informational.ListVersion(clientInfo.NewListVersionParams())
+	if err != nil {
+		return fmt.Errorf("failed to load controller information: %w", err)
+	}
+	self.versionInfo = resp.Payload.Data
+	return nil
+}
+
+// doOnceCacheVersionInfo repeats loadVersion until the controller answers.
+func (self *ZitiEdgeClient) doOnceCacheVersionInfo() {
+	for {
+		err := self.loadVersion()
+		if err == nil {
+			return
 		}
-	})
+		pfxlog.Logger().WithError(err).Error("trying again in 5s")
+		time.Sleep(5 * time.Second)
+	}
 }
