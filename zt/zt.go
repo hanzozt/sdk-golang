@@ -1014,23 +1014,6 @@ func (context *ContextImpl) runRefreshes() {
 	}
 }
 
-func (context *ContextImpl) EnsureAuthenticated(options edge.ConnOptions) error {
-	operation := func() error {
-		pfxlog.Logger().Info("attempting to establish new api session")
-		err := context.Authenticate()
-		if refused(err) || context.closed.Load() {
-			return backoff.Permanent(err)
-		}
-
-		return err
-	}
-	expBackoff := backoff.NewExponentialBackOff()
-	expBackoff.MaxInterval = 10 * time.Second
-	expBackoff.MaxElapsedTime = options.GetConnectTimeout()
-
-	return backoff.Retry(operation, expBackoff)
-}
-
 func (context *ContextImpl) GetCurrentIdentity() (*rest_model.IdentityDetail, error) {
 	if err := context.ensureApiSession(); err != nil {
 		return nil, fmt.Errorf("failed to establish api session (%w)", err)
@@ -1892,6 +1875,16 @@ func (context *ContextImpl) connectEdgeRouter(routerName, ingressUrl string) *ed
 			return newV
 		})
 
+	// Close may have emptied the map while this connection was being made
+	if context.closed.Load() {
+		_ = useConn.Close()
+		return &edgeRouterConnResult{
+			routerUrl:  ingressUrl,
+			routerName: routerName,
+			err:        errContextClosed,
+		}
+	}
+
 	apiSession := context.CtrlClt.GetCurrentApiSession()
 	if useConn.GetBoolHeader(edge.SupportsPostureChecksHeader) && apiSession != nil && apiSession.GetType() == apis.ApiSessionTypeOidc {
 		err = context.CtrlClt.PostureCache.InitializePostureOnEdgeRouter(useConn)
@@ -2615,42 +2608,17 @@ func (mgr *listenerManager) refreshSession() {
 	}
 
 	if err != nil {
-		var detailSessionNotFound = &rest_session.DetailSessionNotFound{}
-		if errors.As(err, &detailSessionNotFound) {
-			// try to create new session
-			mgr.createSessionWithPermissionCheck()
-			return
-		}
-
-		if refused(err) {
-			log.WithError(err).Debugf("failure refreshing bind session for service %v", mgr.listener.GetServiceName())
-			if err := mgr.context.EnsureAuthenticated(mgr.options); err != nil {
-				log.WithError(err).Error("unable to establish API session")
-				return
-			}
-		}
-
-		session, err = mgr.context.refreshSession(mgr.session)
-		if err != nil {
-			if refused(err) {
-				log.WithError(err).Errorf(
-					"failure refreshing bind session even after re-authenticating api session. service %v",
-					mgr.listener.GetServiceName())
-				return
-			}
-
-			log.WithError(err).Errorf("failed to to refresh session %v", *mgr.session.ID)
-
-			// try to create new session
-			mgr.createSessionWithPermissionCheck()
-		}
+		// Replace a session the controller no longer serves. A token names the API
+		// session it was made under, so signing in again does not revive it, and
+		// creating the session signs in when that is what is refused.
+		log.WithError(err).Warn("failed to refresh bind session, creating a new one")
+		mgr.createSessionWithPermissionCheck()
+		return
 	}
 
-	// token only returned on created, so if we refreshed the session (as opposed to creating a new one) we have to back-fill it on lookups
-	if session != nil {
-		session.Token = mgr.session.Token
-		mgr.sessionRefreshed(session)
-	}
+	// the token is only returned on create, so a refreshed session takes it from the one in hand
+	session.Token = mgr.session.Token
+	mgr.sessionRefreshed(session)
 }
 
 func (mgr *listenerManager) createSessionWithBackoff() error {

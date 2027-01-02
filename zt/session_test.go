@@ -17,6 +17,7 @@ import (
 
 	"github.com/go-openapi/runtime"
 	"github.com/go-openapi/strfmt"
+	"github.com/golang-jwt/jwt/v5"
 	"github.com/hanzozt/edge-api/rest_client_api_client/session"
 	"github.com/hanzozt/edge-api/rest_model"
 	"github.com/hanzozt/edge-api/rest_util"
@@ -297,6 +298,32 @@ func TestSignIn(t *testing.T) {
 				require.True(t, old.IsClosed())
 			},
 		},
+		"a sign-in answered without a session fails": {
+			path: "/authenticate",
+			answer: func(w http.ResponseWriter, _ *http.Request, _ int32) bool {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte("{}"))
+				return true
+			},
+			check: func(t *testing.T, ctx *ContextImpl, _, _ *atomic.Int32) {
+				require.Error(t, ctx.Authenticate())
+				require.Nil(t, ctx.CtrlClt.GetCurrentApiSession())
+			},
+		},
+		"a refresh answered without a session keeps the one in hand": {
+			path: "/current-api-session",
+			answer: func(w http.ResponseWriter, _ *http.Request, _ int32) bool {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte("{}"))
+				return true
+			},
+			check: func(t *testing.T, ctx *ContextImpl, _, _ *atomic.Int32) {
+				var known edgeApis.ApiSession = edgeApis.NewApiSessionLegacy("new")
+				ctx.CtrlClt.ApiSession.Store(&known)
+				require.Error(t, ctx.Authenticate())
+				require.Equal(t, known, ctx.CtrlClt.GetCurrentApiSession())
+			},
+		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			var requests, deleted atomic.Int32
@@ -442,4 +469,119 @@ func TestALateConnectionIsClosed(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("the late connection was left open")
 	}
+}
+
+// issuer is a controller whose bind tokens name the API session they were made
+// under, and which knows only the latest API session.
+type issuer struct {
+	*ctrl
+	sync.Mutex
+	signIns int
+	current string // the API session it knows, none after forget
+}
+
+func (c *issuer) forget() {
+	c.Lock()
+	defer c.Unlock()
+	c.current = ""
+}
+
+func (c *issuer) serve(w http.ResponseWriter, r *http.Request) {
+	c.Lock()
+	defer c.Unlock()
+	w.Header().Set("Content-Type", "application/json")
+	refuse := func() {
+		w.WriteHeader(http.StatusUnauthorized)
+		_, _ = w.Write([]byte(`{"error":{"code":"UNAUTHORIZED","message":"unauthorized"},"meta":{}}`))
+	}
+	known := c.current != "" && r.Header.Get("zt-session") == c.current
+
+	switch path := strings.TrimPrefix(r.URL.Path, "/edge/client/v1"); {
+	case path == "/version":
+		c.reply(w, http.StatusOK, map[string]any{})
+	case r.Method == http.MethodPost && path == "/authenticate":
+		c.signIns++
+		c.current = fmt.Sprintf("api-%d", c.signIns)
+		c.reply(w, http.StatusOK, map[string]any{
+			"id": c.current, "token": c.current, "identityId": "id",
+			"identity":    map[string]any{"id": "id", "name": "host"},
+			"authQueries": []any{},
+			"expiresAt":   time.Now().Add(time.Hour).UTC().Format(time.RFC3339),
+		})
+	case !known:
+		refuse()
+	case r.Method == http.MethodPost && path == "/sessions":
+		token, err := jwt.NewWithClaims(jwt.SigningMethodHS256, &edgeApis.ServiceAccessClaims{
+			RegisteredClaims: jwt.RegisteredClaims{
+				ID:       "session",
+				Subject:  *hosted().ID,
+				IssuedAt: jwt.NewNumericDate(time.Now()),
+			},
+			ApiSessionId: c.current,
+			Type:         string(rest_model.DialBindBind),
+		}).SignedString([]byte("key"))
+		if err != nil {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		session := c.session()
+		session.Token = &token
+		c.reply(w, http.StatusCreated, session)
+	case path == "/services/"+*hosted().ID+"/edge-routers":
+		claims := &edgeApis.ServiceAccessClaims{}
+		_, _, err := jwt.NewParser().ParseUnverified(r.Header.Get("session-token"), claims)
+		if err != nil || claims.ApiSessionId != c.current {
+			refuse()
+			return
+		}
+		c.reply(w, http.StatusOK, map[string]any{"edgeRouters": c.session().EdgeRouters})
+	case path == "/services":
+		w.WriteHeader(http.StatusOK)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"data": []*rest_model.ServiceDetail{hosted()},
+			"meta": map[string]any{"pagination": map[string]any{"limit": 500, "offset": 0, "totalCount": 1}},
+		})
+	default:
+		c.reply(w, http.StatusNotFound, map[string]any{})
+	}
+}
+
+// A bind token dies with the API session it names, so a hosted service needs a
+// new session after a new sign-in.
+func TestListenerBindsAgainAfterANewSignIn(t *testing.T) {
+	if testing.Short() {
+		t.Skip("waits out the 30s session refresh floor")
+	}
+	r := newRouter(t)
+	c := &issuer{ctrl: newCtrl(t, r.url), current: "api-session-token"}
+	c.srv.Config.Handler = http.HandlerFunc(c.serve)
+	ctx := newHost(t, c.ctrl, nil)
+
+	listener, err := ctx.ListenWithOptions(restartSvc, &ListenOptions{ConnectTimeout: 20 * time.Second})
+	require.NoError(t, err)
+	first := r.awaitBind(t, 5*time.Second, "first bind")
+
+	time.Sleep(31 * time.Second) // a refresh is skipped within 30s of the last one
+	c.forget()
+	r.stop()
+	r.start()
+
+	next := r.awaitBind(t, 10*time.Second, "new sign-in, listener did not bind again")
+	require.NotEqual(t, first, next)
+	require.False(t, listener.(interface{ IsClosed() bool }).IsClosed())
+}
+
+func TestAConnectionMadeAsTheContextClosesIsClosed(t *testing.T) {
+	r := newRouter(t)
+	ctx := newHost(t, newCtrl(t, r.url), nil)
+	ctx.Close()
+
+	result := ctx.connectEdgeRouter("router", r.url)
+	require.ErrorIs(t, result.err, errContextClosed)
+
+	// a closed connection takes itself out of the map
+	require.Eventually(t, func() bool {
+		conn, found := ctx.routerConnections.Get(r.url)
+		return !found || conn.IsClosed()
+	}, time.Second, 10*time.Millisecond)
 }

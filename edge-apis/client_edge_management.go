@@ -170,10 +170,13 @@ func (self *ZitiEdgeManagement) legacyAuth(credentials Credentials, configTypes 
 	if err != nil {
 		return nil, err
 	}
+	if resp.GetPayload().Data == nil {
+		return nil, errNoApiSession
+	}
 
 	return &ApiSessionLegacy{
 		Detail:         resp.GetPayload().Data,
-		RequestHeaders: credentials.GetRequestHeaders()}, err
+		RequestHeaders: credentials.GetRequestHeaders()}, nil
 }
 
 // oidcAuth performs OIDC OAuth flow based authentication.
@@ -209,6 +212,9 @@ func (self *ZitiEdgeManagement) RefreshApiSession(apiSession ApiSession, httpCli
 
 		if err != nil {
 			return nil, rest_util.WrapErr(err)
+		}
+		if newApiSessionDetail.Payload.Data == nil {
+			return nil, errNoApiSession
 		}
 
 		newApiSession := &ApiSessionLegacy{

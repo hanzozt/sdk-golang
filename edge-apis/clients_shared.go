@@ -89,6 +89,10 @@ type ApiClientConfig struct {
 	Proxy            func(r *http.Request) (*url.URL, error)
 }
 
+// errNoApiSession is a success answer without the API session, which no
+// controller sends but something between it and the client may.
+var errNoApiSession = errors.New("the answer holds no api session")
+
 // statusError is the HTTP status of an OIDC response that was not the one asked for.
 type statusError int
 

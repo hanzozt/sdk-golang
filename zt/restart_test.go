@@ -190,7 +190,7 @@ type router struct {
 	t     *testing.T
 	addr  transport.Address
 	url   string
-	binds chan struct{}
+	binds chan string // the token of each bind accepted
 	// startOver tells the host of the last bind to drop its session
 	startOver atomic.Value
 
@@ -210,7 +210,7 @@ func newRouter(t *testing.T) *router {
 	addr, err := transport.ParseAddress(url)
 	require.NoError(t, err)
 
-	r := &router{t: t, addr: addr, url: url, binds: make(chan struct{}, 16)}
+	r := &router{t: t, addr: addr, url: url, binds: make(chan string, 16)}
 	r.start()
 	t.Cleanup(r.stop)
 	return r
@@ -251,7 +251,7 @@ func (r *router) bind(b channel.Binding) error {
 		reply := edge.NewStateConnectedMsg(connId)
 		reply.ReplyTo(m)
 		if err := ch.Send(reply); err == nil {
-			r.binds <- struct{}{}
+			r.binds <- string(m.Body)
 		}
 	})
 	return nil
@@ -271,13 +271,14 @@ func (r *router) stop() {
 	r.chs = nil
 }
 
-func (r *router) awaitBind(t *testing.T, within time.Duration, why string) {
+func (r *router) awaitBind(t *testing.T, within time.Duration, why string) (token string) {
 	t.Helper()
 	select {
-	case <-r.binds:
+	case token = <-r.binds:
 	case <-time.After(within):
 		t.Fatalf("no bind within %v: %s", within, why)
 	}
+	return token
 }
 
 // A service bound while the controller answers 502 binds once it answers,
