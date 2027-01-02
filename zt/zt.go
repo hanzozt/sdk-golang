@@ -66,8 +66,8 @@ import (
 type SessionType rest_model.DialBind
 
 const (
-	LatencyCheckInterval = 30 * time.Second
-	LatencyCheckTimeout  = 10 * time.Second
+	LatencyCheckInterval = 2 * time.Second
+	LatencyCheckTimeout  = 3 * time.Second
 
 	ClientConfigV1 = "zt-tunneler-client.v1"
 	InterceptV1    = "intercept.v1"
