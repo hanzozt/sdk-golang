@@ -6,6 +6,7 @@ import (
 	"net"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/hanzozt/sdk-golang/zt"
 	"github.com/hanzozt/sdk-golang/zt/edge"
@@ -52,7 +53,7 @@ func urlToServiceName(addr string) string {
 }
 
 // getConn returns an edge.Conn that can act as a net.Conn, but is pooled by service name.
-func (transport *ZitiTransport) getConn(addr string) (edge.Conn, error) {
+func (transport *ZitiTransport) getConn(ctx context.Context, addr string) (edge.Conn, error) {
 	var err error
 	edgeConn := transport.connByAddr.Upsert(addr, nil, func(_ bool, existingConn edge.Conn, _ edge.Conn) edge.Conn {
 		if existingConn == nil || existingConn.IsClosed() {
@@ -64,7 +65,7 @@ func (transport *ZitiTransport) getConn(addr string) (edge.Conn, error) {
 				return nil
 			}
 
-			newConn, err = transport.Context.Dial(serviceName)
+			newConn, err = transport.Context.DialWithOptions(serviceName, &zt.DialOptions{Context: ctx, ConnectTimeout: 5 * time.Second})
 
 			return newConn
 		}
@@ -76,13 +77,13 @@ func (transport *ZitiTransport) getConn(addr string) (edge.Conn, error) {
 }
 
 func (transport *ZitiTransport) DialContext(ctx context.Context, network, addr string) (net.Conn, error) {
-	edgeConn, err := transport.getConn(addr)
+	edgeConn, err := transport.getConn(ctx, addr)
 
 	return edgeConn, err
 }
 
 func (transport *ZitiTransport) DialTLSContext(ctx context.Context, network, addr string) (net.Conn, error) {
-	edgeConn, err := transport.getConn(addr)
+	edgeConn, err := transport.getConn(ctx, addr)
 
 	if err != nil {
 		return nil, err

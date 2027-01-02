@@ -72,7 +72,7 @@ func NewManagementApiClientWithConfig(config *ApiClientConfig) *ManagementApiCli
 	ret.API = &api
 	ret.AuthEnabledApi = &api
 
-	api.doOnceCacheVersionInfo()
+	_ = api.loadVersion()
 
 	return ret
 }
@@ -93,7 +93,7 @@ type ZitiEdgeManagement struct {
 	// oidcDynamicallyEnabled will cause the client to check the controller for OIDC support and use if possible as long as useOidc was not explicitly set
 	oidcDynamicallyEnabled bool //currently defaults false till HA release
 
-	versionOnce sync.Once
+	versionLock sync.Mutex
 	versionInfo *rest_model.Version
 
 	TotpCodeProvider    TotpCodeProvider
@@ -127,12 +127,14 @@ func (self *ZitiEdgeManagement) ListControllers() (*rest_model.ControllersList, 
 }
 
 func (self *ZitiEdgeManagement) Authenticate(credentials Credentials, configTypes []string, httpClient *http.Client) (ApiSession, error) {
-	self.doOnceCacheVersionInfo()
 	useOidc := false
 
 	if self.useOidcExplicitlySet {
 		useOidc = self.useOidc
 	} else if self.oidcDynamicallyEnabled {
+		if err := self.loadVersion(); err != nil {
+			return nil, err
+		}
 		useOidc = self.ControllerSupportsOidc()
 	}
 
@@ -168,10 +170,13 @@ func (self *ZitiEdgeManagement) legacyAuth(credentials Credentials, configTypes 
 	if err != nil {
 		return nil, err
 	}
+	if resp.GetPayload().Data == nil {
+		return nil, errNoApiSession
+	}
 
 	return &ApiSessionLegacy{
 		Detail:         resp.GetPayload().Data,
-		RequestHeaders: credentials.GetRequestHeaders()}, err
+		RequestHeaders: credentials.GetRequestHeaders()}, nil
 }
 
 // oidcAuth performs OIDC OAuth flow based authentication.
@@ -208,6 +213,9 @@ func (self *ZitiEdgeManagement) RefreshApiSession(apiSession ApiSession, httpCli
 		if err != nil {
 			return nil, rest_util.WrapErr(err)
 		}
+		if newApiSessionDetail.Payload.Data == nil {
+			return nil, errNoApiSession
+		}
 
 		newApiSession := &ApiSessionLegacy{
 			Detail:         newApiSessionDetail.Payload.Data,
@@ -238,7 +246,7 @@ func (self *ZitiEdgeManagement) ExchangeTokens(curTokens *oidc.Tokens[*oidc.IDTo
 
 // ControllerSupportsHa checks if the controller supports high-availability by inspecting its capabilities.
 func (self *ZitiEdgeManagement) ControllerSupportsHa() bool {
-	self.doOnceCacheVersionInfo()
+	_ = self.loadVersion()
 
 	if self.versionInfo != nil && self.versionInfo.Capabilities != nil {
 		return stringz.Contains(self.versionInfo.Capabilities, string(rest_model.CapabilitiesHACONTROLLER))
@@ -249,7 +257,7 @@ func (self *ZitiEdgeManagement) ControllerSupportsHa() bool {
 
 // ControllerSupportsOidc checks if the controller supports OIDC authentication by inspecting its capabilities.
 func (self *ZitiEdgeManagement) ControllerSupportsOidc() bool {
-	self.doOnceCacheVersionInfo()
+	_ = self.loadVersion()
 
 	if self.versionInfo != nil && self.versionInfo.Capabilities != nil {
 		return stringz.Contains(self.versionInfo.Capabilities, string(rest_model.CapabilitiesOIDCAUTH))
@@ -258,16 +266,20 @@ func (self *ZitiEdgeManagement) ControllerSupportsOidc() bool {
 	return false
 }
 
-// doOnceCacheVersionInfo caches the controller version information including capabilities on first call.
-// Subsequent calls are no-ops due to sync.Once synchronization.
-func (self *ZitiEdgeManagement) doOnceCacheVersionInfo() {
-	self.versionOnce.Do(func() {
-		versionParams := manInfo.NewListVersionParams()
+// loadVersion asks the controller once for its version and capabilities, and
+// caches them when it answers.
+func (self *ZitiEdgeManagement) loadVersion() error {
+	self.versionLock.Lock()
+	defer self.versionLock.Unlock()
 
-		versionResp, _ := self.Informational.ListVersion(versionParams)
+	if self.versionInfo != nil {
+		return nil
+	}
 
-		if versionResp != nil {
-			self.versionInfo = versionResp.Payload.Data
-		}
-	})
+	resp, err := self.Informational.ListVersion(manInfo.NewListVersionParams())
+	if err != nil {
+		return fmt.Errorf("failed to load controller information: %w", err)
+	}
+	self.versionInfo = resp.Payload.Data
+	return nil
 }

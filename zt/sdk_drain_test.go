@@ -1,6 +1,7 @@
 package zt
 
 import (
+	"context"
 	"errors"
 	"io"
 	"net"
@@ -111,7 +112,7 @@ func TestSyntheticRouterWithdrawal(t *testing.T) {
 		if err != nil {
 			return nil, err
 		}
-		return ctx.dialWhenRouted(&rest_model.ServiceDetail{}, s, &edge.DialOptions{ConnectTimeout: time.Second})
+		return ctx.dialWhenRouted(context.Background(), &rest_model.ServiceDetail{}, s, &edge.DialOptions{ConnectTimeout: time.Second})
 	}
 	check := func(c edge.Conn, want byte) {
 		var data [1]byte

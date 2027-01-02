@@ -169,6 +169,8 @@ func (self *CtrlClient) Authenticate() (apis.ApiSession, error) {
 
 	_, err = self.GetIdentity()
 	if err != nil {
+		// of no use without its certificate, so not left on the controller
+		_, _ = self.API.CurrentAPISession.DeleteCurrentAPISession(current_api_session.NewDeleteCurrentAPISessionParams(), self.GetCurrentApiSession())
 		return nil, rest_util.WrapErr(err)
 	}
 
@@ -304,7 +306,7 @@ func (self *CtrlClient) GetIdentity() (identity.Identity, error) {
 		err := self.EnsureApiSessionCertificate()
 
 		if err != nil {
-			return nil, fmt.Errorf("could not ensure an API Session certificate is available: %v", err)
+			return nil, fmt.Errorf("could not ensure an API Session certificate is available: %w", err)
 		}
 	}
 

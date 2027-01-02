@@ -89,6 +89,29 @@ type ApiClientConfig struct {
 	Proxy            func(r *http.Request) (*url.URL, error)
 }
 
+// errNoApiSession is a success answer without the API session, which no
+// controller sends but something between it and the client may.
+var errNoApiSession = errors.New("the answer holds no api session")
+
+// statusError is the HTTP status of an OIDC response that was not the one asked for.
+type statusError int
+
+func (s statusError) Error() string        { return fmt.Sprintf("status %d", int(s)) }
+func (s statusError) IsCode(code int) bool { return int(s) == code }
+func (s statusError) IsServerError() bool  { return s/100 == 5 }
+
+// withStatus gives an error of the OIDC library that names an HTTP status only in
+// its text that status as a type.
+func withStatus(err error) error {
+	var status int
+	if _, text, found := strings.Cut(err.Error(), "http status not ok: "); found {
+		if _, scanErr := fmt.Sscan(text, &status); scanErr == nil {
+			return fmt.Errorf("%w: %w", statusError(status), err)
+		}
+	}
+	return err
+}
+
 // exchangeTokens exchanges OIDC tokens for refreshed tokens. It uses refresh tokens preferentially,
 // falling back to non-expired access tokens if refresh is unavailable.
 func exchangeTokens(clientTransportPool ClientTransportPool, curTokens *oidc.Tokens[*oidc.IDTokenClaims], client *http.Client) (*oidc.Tokens[*oidc.IDTokenClaims], error) {
@@ -107,18 +130,18 @@ func exchangeTokens(clientTransportPool ClientTransportPool, curTokens *oidc.Tok
 		}
 
 		if expired {
-			return nil, errors.New("cannot exchange token: refresh token not found, access token expired")
+			return nil, oidc.ErrInvalidGrant().WithDescription("cannot exchange token: refresh token not found, access token expired")
 		}
 
 		if curTokens.AccessToken == "" {
-			return nil, errors.New("cannot exchange token: refresh token not found, access token not found")
+			return nil, oidc.ErrInvalidGrant().WithDescription("cannot exchange token: refresh token not found, access token not found")
 		}
 		subjectToken = curTokens.AccessToken
 		subjectTokenType = oidc.AccessTokenType
 	}
 
 	if subjectToken == "" {
-		return nil, errors.New("cannot exchange token: refresh token not found, access token not found or expired")
+		return nil, oidc.ErrInvalidGrant().WithDescription("cannot exchange token: refresh token not found, access token not found or expired")
 	}
 
 	var outTokens *oidc.Tokens[*oidc.IDTokenClaims]
@@ -182,7 +205,7 @@ func exchangeTokens(clientTransportPool ClientTransportPool, curTokens *oidc.Tok
 	})
 
 	if err != nil {
-		return nil, err
+		return nil, withStatus(err)
 	}
 
 	return outTokens, nil
@@ -427,7 +450,7 @@ func (e *EdgeOidcAuthenticator) handlePrimaryAndSecondaryAuth(verificationParams
 
 	// something went wrong
 	if resp.StatusCode() != http.StatusOK {
-		return nil, fmt.Errorf("credential submission failed with status %d", resp.StatusCode())
+		return nil, fmt.Errorf("credential submission failed with %w", statusError(resp.StatusCode()))
 	}
 
 	totpRequiredHeader := resp.Header().Get(TotpRequiredHeader)
@@ -471,7 +494,7 @@ func (e *EdgeOidcAuthenticator) handlePrimaryAndSecondaryAuth(verificationParams
 	case http.StatusBadRequest:
 		return nil, errors.New("totp code did not verify")
 	default:
-		return nil, fmt.Errorf("unexpected response code %d from TOTP verification", resp.StatusCode())
+		return nil, fmt.Errorf("unexpected response from TOTP verification, %w", statusError(resp.StatusCode()))
 	}
 }
 
@@ -506,7 +529,7 @@ func (e *EdgeOidcAuthenticator) initOAuthFlow(pkceParams *pkceParameters) (*veri
 			body = []byte("<body was empty>")
 		}
 
-		return nil, fmt.Errorf("authentication request start failed with status %d, either a misconfigured request was sent or the expected redirect URL (%s) is not allowed: %s", resp.StatusCode(), e.RedirectUri, body)
+		return nil, fmt.Errorf("authentication request start failed with %w, either a misconfigured request was sent or the expected redirect URL (%s) is not allowed: %s", statusError(resp.StatusCode()), e.RedirectUri, body)
 	}
 
 	verificationParams.AuthRequestId = resp.Header().Get(AuthRequestIdHeader)
@@ -549,7 +572,7 @@ func (e *EdgeOidcAuthenticator) exchangeAuthorizationCodeForTokens(code string, 
 	}
 
 	if tokenResp.StatusCode() != http.StatusOK {
-		return nil, fmt.Errorf("token exchange failed with status %d: %s", tokenResp.StatusCode(), string(tokenResp.Body()))
+		return nil, fmt.Errorf("token exchange failed with %w: %s", statusError(tokenResp.StatusCode()), string(tokenResp.Body()))
 	}
 
 	// Parse token response

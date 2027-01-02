@@ -17,7 +17,7 @@
 package zt
 
 import (
-	"encoding/json"
+	"context"
 	"errors"
 	"fmt"
 	"math"
@@ -35,8 +35,6 @@ import (
 
 	"github.com/go-openapi/strfmt"
 	"github.com/google/uuid"
-	"github.com/hanzozt/edge-api/rest_client_api_client/authentication"
-	"github.com/hanzozt/edge-api/rest_client_api_client/service"
 	rest_session "github.com/hanzozt/edge-api/rest_client_api_client/session"
 	"github.com/hanzozt/edge-api/rest_util"
 	"github.com/hanzozt/foundation/v2/concurrenz"
@@ -51,7 +49,6 @@ import (
 	"github.com/cenkalti/backoff/v4"
 	"github.com/hanzozt/channel/v4"
 	"github.com/hanzozt/channel/v4/latency"
-	"github.com/hanzozt/edge-api/rest_client_api_client/current_api_session"
 	"github.com/hanzozt/edge-api/rest_model"
 	"github.com/hanzozt/foundation/v2/versions"
 	"github.com/hanzozt/identity"
@@ -212,9 +209,10 @@ type ContextImpl struct {
 	closeNotify chan struct{}
 
 	events.EventEmmiter
-	authAttemptLock                 sync.Mutex
-	lastSuccessfulApiSessionRefresh time.Time
-	routerProxy                     func(addr string) *transport.ProxyConfiguration
+	authAttemptLock sync.Mutex // guards authAttempt, never held while waiting
+	authAttempt     *authAttempt
+	authPause       time.Duration // owned by the attempt under way
+	routerProxy     func(addr string) *transport.ProxyConfiguration
 
 	maxControlConnections int
 	maxDefaultConnections int
@@ -800,12 +798,12 @@ func (context *ContextImpl) refreshServices(forceRefresh, refreshAfterAuth bool)
 		log.Debug("checking if service updates available")
 		if checkService, lastServiceUpdate, err = context.CtrlClt.IsServiceListUpdateAvailable(); err != nil {
 			log.WithError(err).Error("failed to check if service list update is available")
-			target := &current_api_session.ListServiceUpdatesUnauthorized{}
-			if !errors.As(err, &target) {
+			if !refused(err) {
 				checkService = true
 			} else {
 				if err = context.Authenticate(); err != nil {
 					log.WithError(err).Error("unable to re-authenticate during service list refresh")
+					return err
 				} else {
 					if checkService, lastServiceUpdate, err = context.CtrlClt.IsServiceListUpdateAvailable(); err != nil {
 						checkService = true
@@ -824,15 +822,14 @@ func (context *ContextImpl) refreshServices(forceRefresh, refreshAfterAuth bool)
 				return err
 			}
 
-			target := &service.ListServicesUnauthorized{}
-			if !errors.As(err, &target) {
+			if !refused(err) {
 				return err
 			}
 
 			log.Info("attempting to re-authenticate")
 			if authErr := context.Authenticate(); authErr != nil {
 				log.WithError(authErr).Error("unable to re-authenticate during services refresh")
-				return err
+				return authErr
 			}
 			if services, err = context.CtrlClt.GetServices(); err != nil {
 				return err
@@ -858,12 +855,11 @@ func (context *ContextImpl) RefreshService(serviceName string) (*rest_model.Serv
 
 	serviceDetail, err := context.CtrlClt.GetService(serviceName)
 	if err != nil {
-		target := &service.ListServicesUnauthorized{}
-		if errors.As(err, &target) {
+		if refused(err) {
 			log.Info("attempting to re-authenticate")
 			if authErr := context.Authenticate(); authErr != nil {
 				log.WithError(authErr).Error("unable to re-authenticate during service refresh")
-				return nil, err
+				return nil, authErr
 			}
 			if serviceDetail, err = context.CtrlClt.GetService(serviceName); err != nil {
 				return nil, err
@@ -993,33 +989,14 @@ func (context *ContextImpl) runRefreshes() {
 			return
 
 		case <-time.After(time.Until(refreshAt)):
-			apiSession := context.CtrlClt.GetCurrentApiSession()
-
-			if apiSession == nil {
-				pfxlog.Logger().Warn("could not refresh api session, current api session is nil, authenticating")
-				if err := context.Authenticate(); err != nil {
-					pfxlog.Logger().WithError(err).Error("failed to authenticate")
-				}
-				refreshAt = time.Now().Add(5 * time.Second)
+			refreshAt = time.Now().Add(5 * time.Second)
+			if err := context.Authenticate(); err != nil {
+				log.WithError(err).Error("could not refresh api session")
 				continue
 			}
-
-			newApiSession, err := context.CtrlClt.Refresh()
-
-			if err != nil {
-				log.Errorf("could not refresh apiSession: %v", err)
-
-				refreshAt = time.Now().Add(5 * time.Second)
-			} else {
-				exp := newApiSession.GetExpiresAt()
-				refreshAt = renewAt(*exp)
-				log.Debugf("apiSession refreshed, new expiration[%s]", *exp)
-
-				updateErr := context.updateTokenOnAllErs(newApiSession)
-
-				if updateErr != nil {
-					pfxlog.Logger().WithError(updateErr).Warn("error updating current api session token on edge routers")
-				}
+			if apiSession := context.CtrlClt.GetCurrentApiSession(); apiSession != nil && apiSession.GetExpiresAt() != nil {
+				refreshAt = renewAt(*apiSession.GetExpiresAt())
+				log.Debugf("apiSession refreshed, new expiration[%s]", *apiSession.GetExpiresAt())
 			}
 
 		case <-svcRefreshTick.C:
@@ -1035,23 +1012,6 @@ func (context *ContextImpl) runRefreshes() {
 			context.refreshSessions()
 		}
 	}
-}
-
-func (context *ContextImpl) EnsureAuthenticated(options edge.ConnOptions) error {
-	operation := func() error {
-		pfxlog.Logger().Info("attempting to establish new api session")
-		err := context.Authenticate()
-		if err != nil {
-			return backoff.Permanent(err)
-		}
-
-		return err
-	}
-	expBackoff := backoff.NewExponentialBackOff()
-	expBackoff.MaxInterval = 10 * time.Second
-	expBackoff.MaxElapsedTime = options.GetConnectTimeout()
-
-	return backoff.Retry(operation, expBackoff)
 }
 
 func (context *ContextImpl) GetCurrentIdentity() (*rest_model.IdentityDetail, error) {
@@ -1083,29 +1043,28 @@ func (context *ContextImpl) GetCurrentIdentityWithBackoff() (*rest_model.Identit
 	return detail, nil
 }
 
-func (context *ContextImpl) setUnauthenticated() {
-	prevApiSessionPtr := context.CtrlClt.ApiSession.Swap(nil)
-	willEmit := prevApiSessionPtr != nil
-
-	context.CtrlClt.ApiSessionCertificate = nil
-
-	context.CloseAllEdgeRouterConns()
-	context.sessions.Clear()
-
-	if willEmit {
-		context.Emit(EventAuthenticationStateUnauthenticated, *prevApiSessionPtr)
-	}
-}
-
+// authenticate signs in. What the previous API session opened is closed once
+// the controller has answered, and is left working when it has not.
 func (context *ContextImpl) authenticate() error {
 	logrus.Debug("attempting to authenticate")
-	context.sessions.Clear()
-
-	context.setUnauthenticated()
+	prev := context.CtrlClt.ApiSession.Load()
+	// connections made from here on may belong to the new session
+	routers := context.routerConnections.Items()
 
 	apiSession, err := context.CtrlClt.Authenticate()
 
+	if prev != nil {
+		context.Emit(EventAuthenticationStateUnauthenticated, *prev)
+	}
+
+	if err == nil || refused(err) {
+		context.closeRouterConns(routers)
+		context.sessions.Clear()
+	}
+
 	if err != nil {
+		// a sign-in that failed part way has stored a session nothing else uses
+		context.CtrlClt.ApiSession.Store(nil)
 		return err
 	}
 
@@ -1124,31 +1083,120 @@ func (context *ContextImpl) authenticate() error {
 	return context.onFullAuth(apiSession)
 }
 
+// Reauthenticate signs in afresh, with the credentials as they are now.
 func (context *ContextImpl) Reauthenticate() error {
-	context.CtrlClt.ApiSession.Store(nil)
-	context.CtrlClt.ApiSessionCertificate = nil
-
-	return context.authenticate()
+	for !context.closed.Load() {
+		context.authAttemptLock.Lock()
+		running := context.authAttempt
+		if running == nil || running.over() {
+			context.CtrlClt.ApiSession.Store(nil)
+			running = context.startAttempt()
+			context.authAttemptLock.Unlock()
+			return context.await(running)
+		}
+		context.authAttemptLock.Unlock()
+		_ = context.await(running) // it began before this call
+	}
+	return errContextClosed
 }
 
-func (context *ContextImpl) Authenticate() error {
-	context.authAttemptLock.Lock()
-	defer context.authAttemptLock.Unlock()
+// authAttempt is an authentication under way. err is set before done closes.
+type authAttempt struct {
+	done chan struct{}
+	err  error
+}
 
-	if context.CtrlClt.GetCurrentApiSession() != nil {
-		if time.Since(context.lastSuccessfulApiSessionRefresh) < 5*time.Second {
-			return nil
-		}
-		logrus.Debug("previous apiSession detected, checking if valid")
-		if err := context.RefreshApiSessionWithBackoff(); err == nil {
-			logrus.Info("previous apiSession refreshed")
-			context.lastSuccessfulApiSessionRefresh = time.Now()
-			return nil
-		} else {
-			logrus.WithError(err).Info("previous apiSession failed to refresh, attempting to authenticate")
-		}
+func (attempt *authAttempt) over() bool {
+	select {
+	case <-attempt.done:
+		return true
+	default:
+		return false
+	}
+}
+
+var errContextClosed = errors.New("context closed")
+
+// Authenticate refreshes the API session, and signs in when there is none or the
+// controller refuses it. It tries once. Callers that arrive while an attempt is
+// under way share its result, and Close releases them. A failed result also
+// answers those arriving in the following pause, which doubles from about a
+// second to about ten while attempts keep failing.
+func (context *ContextImpl) Authenticate() error {
+	if context.closed.Load() {
+		return errContextClosed
 	}
 
+	context.authAttemptLock.Lock()
+	attempt := context.authAttempt
+	if attempt == nil {
+		attempt = context.startAttempt()
+	}
+	context.authAttemptLock.Unlock()
+
+	return context.await(attempt)
+}
+
+// startAttempt starts an authentication. The caller holds authAttemptLock.
+func (context *ContextImpl) startAttempt() *authAttempt {
+	attempt := &authAttempt{done: make(chan struct{})}
+	context.authAttempt = attempt
+	go func() {
+		attempt.err = context.refreshOrAuthenticate()
+		if attempt.err == nil {
+			context.authPause = 0
+		} else {
+			context.authPause = min(max(2*context.authPause, time.Second), 10*time.Second)
+		}
+		pause := context.authPause
+		close(attempt.done)
+
+		if pause > 0 {
+			// jittered so that clients do not retry together
+			select {
+			case <-time.After(pause/2 + time.Duration(rand.Int63n(int64(pause)))):
+			case <-context.closeNotify:
+			}
+		}
+
+		context.authAttemptLock.Lock()
+		defer context.authAttemptLock.Unlock()
+		if context.authAttempt == attempt {
+			context.authAttempt = nil
+		}
+	}()
+	return attempt
+}
+
+func (context *ContextImpl) await(attempt *authAttempt) error {
+	select {
+	case <-attempt.done:
+		return attempt.err
+	case <-context.closeNotify:
+		return errContextClosed
+	}
+}
+
+func (context *ContextImpl) refreshOrAuthenticate() error {
+	if context.CtrlClt.GetCurrentApiSession() != nil {
+		apiSession, err := context.CtrlClt.Refresh()
+		if err == nil {
+			go func() {
+				if updateErr := context.updateTokenOnAllErs(apiSession); updateErr != nil {
+					pfxlog.Logger().WithError(updateErr).Warn("error updating current api session token on edge routers")
+				}
+			}()
+			return nil
+		}
+		if !refused(err) {
+			return fmt.Errorf("could not refresh api session: %w", err)
+		}
+		logrus.WithError(err).Info("api session refused, authenticating")
+	}
+
+	if context.closed.Load() {
+		return errContextClosed
+	}
 	return context.authenticate()
 }
 
@@ -1205,63 +1253,22 @@ func (context *ContextImpl) ConnectAllAvailableErs() error {
 	return errors.Join(resultErrs...)
 }
 
-// RefreshApiSession attempts to refresh the API session and propagate the new token
-// to connected edge routers. Returns two separate error values: the first indicates
-// functional refresh failures (session expired, authentication errors) that affect
-// the refresh operation itself, while the second contains edge router token update
-// failures that don't prevent the refresh from succeeding.
-func (context *ContextImpl) RefreshApiSession() (error, error) {
-	newApiSession, err := context.CtrlClt.Refresh()
-	if err == nil {
-		updateErrs := context.updateTokenOnAllErs(newApiSession)
-		return nil, updateErrs
-	}
-
-	unauthorizedErr := &current_api_session.GetCurrentAPISessionUnauthorized{}
-	if errors.As(err, &unauthorizedErr) {
-		logrus.Info("previous apiSession expired")
-		return backoff.Permanent(err), nil
-	}
-
-	oidcErr := &oidc.Error{}
-	if errors.As(err, &oidcErr) {
-		logrus.Info("oidc error, re-authenticating")
-		return backoff.Permanent(err), nil
-	}
-
-	logrus.WithError(err).Infof("unable to refresh apiSession, error type %T, will retry", err)
-	return err, nil
-}
-
-func (context *ContextImpl) RefreshApiSessionWithBackoff() error {
-	expBackoff := backoff.NewExponentialBackOff()
-
-	expBackoff.InitialInterval = 5 * time.Second
-	expBackoff.MaxInterval = 5 * time.Minute
-	expBackoff.MaxElapsedTime = 24 * time.Hour
-
-	operation := func() error {
-		functionalErr, erUpdateErrs := context.RefreshApiSession()
-		if erUpdateErrs != nil {
-			pfxlog.Logger().WithError(erUpdateErrs).Warn("errors during api session token update on all connected edge routers")
-		}
-
-		return functionalErr
-	}
-
-	return backoff.Retry(operation, expBackoff)
-}
-
 func (context *ContextImpl) CloseAllEdgeRouterConns() {
-	for entry := range context.routerConnections.IterBuffered() {
-		key, val := entry.Key, entry.Val
+	context.closeRouterConns(context.routerConnections.Items())
+}
+
+func (context *ContextImpl) closeRouterConns(conns map[string]edge.RouterConn) {
+	for key, val := range conns {
 		if !val.IsClosed() {
 			if err := val.Close(); err != nil {
 				pfxlog.Logger().WithError(err).Error("error while closing edge router connection")
 			}
 		}
 
-		context.routerConnections.Remove(key)
+		// a newer connection may have taken the address
+		context.routerConnections.RemoveCb(key, func(_ string, v edge.RouterConn, exists bool) bool {
+			return exists && v == val
+		})
 	}
 }
 
@@ -1363,7 +1370,7 @@ func (context *ContextImpl) Dial(serviceName string) (edge.Conn, error) {
 	return context.DialWithOptions(serviceName, defaultOptions)
 }
 
-func (context *ContextImpl) DialWithOptions(serviceName string, options *DialOptions) (edge.Conn, error) {
+func (context *ContextImpl) dial(ctx context.Context, serviceName string, options *DialOptions) (edge.Conn, error) {
 	edgeDialOptions := &edge.DialOptions{
 		ConnectTimeout:  options.ConnectTimeout,
 		Identity:        options.Identity,
@@ -1376,7 +1383,7 @@ func (context *ContextImpl) DialWithOptions(serviceName string, options *DialOpt
 	}
 
 	if err := context.ensureApiSession(); err != nil {
-		return nil, fmt.Errorf("failed to dial: %v", err)
+		return nil, fmt.Errorf("failed to dial: %w", err)
 	}
 
 	svc, ok := context.GetService(serviceName)
@@ -1386,18 +1393,21 @@ func (context *ContextImpl) DialWithOptions(serviceName string, options *DialOpt
 
 	context.addActiveDialService(svc)
 
-	edgeDialOptions.CallerId = context.CtrlClt.GetCurrentApiSession().GetIdentityName()
+	// nil while another caller is signing in
+	if apiSession := context.CtrlClt.GetCurrentApiSession(); apiSession != nil {
+		edgeDialOptions.CallerId = apiSession.GetIdentityName()
+	}
 
 	session, err := context.GetSession(*svc.ID)
 	if err != nil {
 		context.deleteServiceSessions(*svc.ID)
-		if session, err = context.createSessionWithBackoff(svc, SessionType(SessionDial), options); err != nil {
+		if session, err = context.createSessionWithBackoff(ctx, svc, SessionType(SessionDial), edgeDialOptions); err != nil {
 			return nil, fmt.Errorf("unable to dial service '%v' (%w)", serviceName, err)
 		}
 	}
 
 	pfxlog.Logger().WithField("sessionId", *session.ID).WithField("sessionToken", session.Token).Debug("connecting with session")
-	conn, err := context.dialWhenRouted(svc, session, edgeDialOptions)
+	conn, err := context.dialWhenRouted(ctx, svc, session, edgeDialOptions)
 	if err == nil {
 		return conn, nil
 	}
@@ -1409,13 +1419,13 @@ func (context *ContextImpl) DialWithOptions(serviceName string, options *DialOpt
 	}
 
 	context.deleteServiceSessions(*svc.ID)
-	if session, refreshErr = context.createSessionWithBackoff(svc, SessionType(SessionDial), options); refreshErr != nil {
+	if session, refreshErr = context.createSessionWithBackoff(ctx, svc, SessionType(SessionDial), edgeDialOptions); refreshErr != nil {
 		// couldn't create a new session, report the error
 		return nil, fmt.Errorf("unable to dial service '%s' (%w)", serviceName, refreshErr)
 	}
 
 	// retry with new session
-	conn, err = context.dialWhenRouted(svc, session, edgeDialOptions)
+	conn, err = context.dialWhenRouted(ctx, svc, session, edgeDialOptions)
 	if err == nil {
 		return conn, nil
 	}
@@ -1456,26 +1466,6 @@ func (context *ContextImpl) GetServiceForAddr(network, hostname string, port uin
 	return svc, score, nil
 }
 
-func (context *ContextImpl) dialServiceFromAddr(service, network, host string, port uint16) (edge.Conn, error) {
-	appdata := make(map[string]any)
-	appdata["dst_protocol"] = network
-	appdata["dst_port"] = strconv.Itoa(int(port))
-	ip := net.ParseIP(host)
-	if len(ip) != 0 {
-		appdata["dst_ip"] = host
-	} else {
-		appdata["dst_hostname"] = host
-	}
-
-	options := &DialOptions{
-		ConnectTimeout: 5 * time.Second,
-	}
-	appdataJson, _ := json.Marshal(appdata)
-	options.AppData = appdataJson
-
-	return context.DialWithOptions(service, options)
-}
-
 func (context *ContextImpl) DialAddr(network string, addr string) (edge.Conn, error) {
 	host, portStr, err := net.SplitHostPort(addr)
 
@@ -1495,7 +1485,7 @@ func (context *ContextImpl) DialAddr(network string, addr string) (edge.Conn, er
 		return nil, err
 	}
 
-	return context.dialServiceFromAddr(*svc.Name, network, host, uint16(port))
+	return context.dialServiceFromAddr(nil, *svc.Name, network, host, uint16(port))
 }
 
 func (context *ContextImpl) dialSession(service *rest_model.ServiceDetail, session *rest_model.SessionDetail, options *edge.DialOptions) (edge.Conn, error) {
@@ -1512,7 +1502,7 @@ var errNoRouter = errors.New("no edge router can be reached")
 // dialWhenRouted dials, and while no edge router can be reached dials again,
 // further apart each time, until the connect timeout has passed. A router that
 // is connecting to its controller is listed without an address for a moment.
-func (context *ContextImpl) dialWhenRouted(service *rest_model.ServiceDetail, session *rest_model.SessionDetail, options *edge.DialOptions) (edge.Conn, error) {
+func (context *ContextImpl) dialWhenRouted(ctx context.Context, service *rest_model.ServiceDetail, session *rest_model.SessionDetail, options *edge.DialOptions) (edge.Conn, error) {
 	deadline := time.Now().Add(options.GetConnectTimeout())
 	for wait := 50 * time.Millisecond; ; wait = min(2*wait, time.Second) {
 		conn, err := context.dialSession(service, session, options)
@@ -1522,6 +1512,8 @@ func (context *ContextImpl) dialWhenRouted(service *rest_model.ServiceDetail, se
 		select {
 		case <-context.closeNotify:
 			return nil, err
+		case <-ctx.Done():
+			return nil, err
 		case <-time.After(wait):
 		}
 	}
@@ -1530,7 +1522,7 @@ func (context *ContextImpl) dialWhenRouted(service *rest_model.ServiceDetail, se
 func (context *ContextImpl) ensureApiSession() error {
 	if context.CtrlClt.GetCurrentApiSession() == nil {
 		if err := context.Authenticate(); err != nil {
-			return fmt.Errorf("no apiSession, authentication attempt failed: %v", err)
+			return fmt.Errorf("no apiSession, authentication attempt failed: %w", err)
 		}
 	}
 	return nil
@@ -1761,7 +1753,7 @@ func (context *ContextImpl) connectEdgeRouter(routerName, ingressUrl string) *ed
 		Identity: identity.NewIdentity(id),
 		Endpoint: ingAddr,
 		Headers: map[int32][]byte{
-			edge.SessionTokenHeader:           context.CtrlClt.GetCurrentApiSession().GetToken(),
+			edge.SessionTokenHeader:           currentApiSession.GetToken(),
 			edge.SupportsAdmissionDrainHeader: {1},
 		},
 		TransportConfig: map[interface{}]interface{}{},
@@ -1883,6 +1875,16 @@ func (context *ContextImpl) connectEdgeRouter(routerName, ingressUrl string) *ed
 			return newV
 		})
 
+	// Close may have emptied the map while this connection was being made
+	if context.closed.Load() {
+		_ = useConn.Close()
+		return &edgeRouterConnResult{
+			routerUrl:  ingressUrl,
+			routerName: routerName,
+			err:        errContextClosed,
+		}
+	}
+
 	apiSession := context.CtrlClt.GetCurrentApiSession()
 	if useConn.GetBoolHeader(edge.SupportsPostureChecksHeader) && apiSession != nil && apiSession.GetType() == apis.ApiSessionTypeOidc {
 		err = context.CtrlClt.PostureCache.InitializePostureOnEdgeRouter(useConn)
@@ -1976,7 +1978,7 @@ func (context *ContextImpl) getOrCreateSession(serviceId string, sessionType Ses
 	return session, nil
 }
 
-func (context *ContextImpl) createSessionWithBackoff(service *rest_model.ServiceDetail, sessionType SessionType, options edge.ConnOptions) (*rest_model.SessionDetail, error) {
+func (context *ContextImpl) createSessionWithBackoff(ctx context.Context, service *rest_model.ServiceDetail, sessionType SessionType, options edge.ConnOptions) (*rest_model.SessionDetail, error) {
 	expBackoff := backoff.NewExponentialBackOff()
 
 	if sessionType == SessionType(rest_model.DialBindDial) {
@@ -2017,7 +2019,27 @@ func (context *ContextImpl) createSessionWithBackoff(service *rest_model.Service
 		context.cacheSession("create", session)
 	}
 
-	return session, backoff.Retry(operation, expBackoff)
+	return session, backoff.Retry(operation, backoff.WithContext(expBackoff, ctx))
+}
+
+// refused reports whether err is the controller saying that it does not know or
+// accept the API session or the credentials: a 401 from an API operation or an
+// OIDC endpoint, or any OIDC error. The token endpoint answers a session it does
+// not accept with server_error as readily as with invalid_grant.
+func refused(err error) bool {
+	if err == nil {
+		return false
+	}
+	var answer interface{ IsCode(int) bool }
+	if errors.As(err, &answer) {
+		return answer.IsCode(http.StatusUnauthorized)
+	}
+	formatted := &rest_util.APIFormattedError{}
+	if errors.As(err, &formatted) {
+		return formatted.APIError != nil && formatted.Code == errorz.UnauthorizedCode
+	}
+	oidcErr := &oidc.Error{}
+	return errors.As(err, &oidcErr)
 }
 
 func (context *ContextImpl) isNotFoundApiError(err error) bool {
@@ -2040,14 +2062,6 @@ func transient(err error) bool {
 	return errors.As(err, &netErr)
 }
 
-func (context *ContextImpl) isUnauthorizedApiError(err error) bool {
-	apiFormattedErr := &rest_util.APIFormattedError{}
-	if errors.As(err, &apiFormattedErr) {
-		return apiFormattedErr.APIError != nil && apiFormattedErr.Code == errorz.UnauthorizedCode
-	}
-	return false
-}
-
 func (context *ContextImpl) createSession(service *rest_model.ServiceDetail, sessionType SessionType) (*rest_model.SessionDetail, error) {
 	start := time.Now()
 	logger := pfxlog.Logger()
@@ -2055,20 +2069,12 @@ func (context *ContextImpl) createSession(service *rest_model.ServiceDetail, ses
 	session, err := context.getOrCreateSession(*service.ID, sessionType)
 	if err != nil {
 		logger.WithError(err).WithField("errorType", fmt.Sprintf("%T", err)).Warnf("failure creating %s session to service %s", sessionType, *service.Name)
-		var createSessionUnauthorized = &rest_session.CreateSessionUnauthorized{}
-		isUnauthorized := errors.As(err, &createSessionUnauthorized)
-
-		if !isUnauthorized {
-			isUnauthorized = context.isUnauthorizedApiError(err)
-		}
-
-		if isUnauthorized {
-			if err := context.Authenticate(); err != nil {
-				var authenticateUnauthorized = &authentication.AuthenticateUnauthorized{}
-				if errors.As(err, &authenticateUnauthorized) {
-					return nil, backoff.Permanent(err)
+		if refused(err) {
+			if authErr := context.Authenticate(); authErr != nil {
+				if refused(authErr) {
+					return nil, backoff.Permanent(authErr)
 				}
-				return nil, err
+				return nil, authErr
 			}
 		}
 
@@ -2301,26 +2307,25 @@ func (mgr *listenerManager) run() {
 		}
 	}
 
+	// no router is bound to before the identity to bind under is in hand
+	for {
+		err := mgr.setIdentity()
+		if err == nil {
+			break
+		}
+		log.WithError(err).Warn("could not get the identity to bind under")
+		select {
+		case <-mgr.context.closeNotify:
+			mgr.listener.CloseWithError(errors.New("context closed"))
+			return
+		case <-time.After(time.Second):
+		}
+		if mgr.listener.IsClosed() {
+			return
+		}
+	}
+
 	mgr.makeMoreListeners()
-
-	if mgr.options.BindUsingEdgeIdentity {
-		mgr.options.Identity = mgr.context.CtrlClt.GetCurrentApiSession().GetIdentityName()
-	}
-
-	if mgr.options.Identity != "" {
-		id, err := mgr.context.CtrlClt.GetIdentity()
-
-		if err != nil {
-			panic("could not get identity during run")
-		}
-
-		identitySecret, err := signing.AssertIdentityWithSecret(id.Cert().PrivateKey)
-		if err != nil {
-			log.WithError(err).Error("failed to sign identity")
-		} else {
-			mgr.options.IdentitySecret = string(identitySecret)
-		}
-	}
 
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
@@ -2372,6 +2377,37 @@ func (mgr *listenerManager) run() {
 			mgr.listener.CloseWithError(errors.New("context closed"))
 		}
 	}
+}
+
+// setIdentity fills in the identity the service is bound under, if one was asked for.
+func (mgr *listenerManager) setIdentity() error {
+	if mgr.options.BindUsingEdgeIdentity {
+		if err := mgr.context.ensureApiSession(); err != nil {
+			return err
+		}
+		apiSession := mgr.context.CtrlClt.GetCurrentApiSession()
+		if apiSession == nil {
+			return errors.New("another sign-in is under way")
+		}
+		mgr.options.Identity = apiSession.GetIdentityName()
+	}
+
+	if mgr.options.Identity == "" {
+		return nil
+	}
+
+	id, err := mgr.context.CtrlClt.GetIdentity()
+	if err != nil {
+		return err
+	}
+
+	identitySecret, err := signing.AssertIdentityWithSecret(id.Cert().PrivateKey)
+	if err != nil {
+		pfxlog.Logger().WithError(err).Error("failed to sign identity")
+	} else {
+		mgr.options.IdentitySecret = string(identitySecret)
+	}
+	return nil
 }
 
 func (mgr *listenerManager) sessionRefreshed(session *rest_model.SessionDetail) {
@@ -2438,7 +2474,8 @@ func (mgr *listenerManager) handleRouterConnectResult(result *edgeRouterConnResu
 
 	delete(mgr.connects, result.routerUrl)
 	routerConnection := result.routerConnection
-	if routerConnection == nil {
+	// without a session there is nothing to bind: a later tick connects again
+	if routerConnection == nil || mgr.session == nil {
 		return
 	}
 
@@ -2490,8 +2527,19 @@ func (mgr *listenerManager) createListener(routerConnection edge.RouterConn, ses
 }
 
 func (mgr *listenerManager) makeMoreListeners() {
+	if mgr.listener.IsClosed() {
+		return
+	}
+	// a start-over drops the session, and making the next one may fail
+	if mgr.session == nil {
+		mgr.refreshSession()
+		if mgr.session == nil {
+			return
+		}
+	}
+
 	log := pfxlog.Logger().WithField("service", *mgr.service.Name).WithField("erCount", len(mgr.session.EdgeRouters))
-	if mgr.listener.IsClosed() || len(mgr.routerConnections) >= mgr.options.MaxTerminators || len(mgr.session.EdgeRouters) <= len(mgr.routerConnections) {
+	if len(mgr.routerConnections) >= mgr.options.MaxTerminators || len(mgr.session.EdgeRouters) <= len(mgr.routerConnections) {
 		log.Trace("not trying to make more connections")
 		return
 	}
@@ -2560,50 +2608,17 @@ func (mgr *listenerManager) refreshSession() {
 	}
 
 	if err != nil {
-		var detailSessionNotFound = &rest_session.DetailSessionNotFound{}
-		if errors.As(err, &detailSessionNotFound) {
-			// try to create new session
-			mgr.createSessionWithPermissionCheck()
-			return
-		}
-
-		var detailSessionUnauthorized = &rest_session.DetailSessionUnauthorized{}
-		if errors.As(err, &detailSessionUnauthorized) {
-			log.WithError(err).Debugf("failure refreshing bind session for service %v", mgr.listener.GetServiceName())
-			if err := mgr.context.EnsureAuthenticated(mgr.options); err != nil {
-				err := fmt.Errorf("unable to establish API session (%w)", err)
-				if len(mgr.routerConnections) == 0 {
-					mgr.listener.CloseWithError(err)
-				}
-				return
-			}
-		}
-
-		session, err = mgr.context.refreshSession(mgr.session)
-		if err != nil {
-			detailSessionUnauthorized = &rest_session.DetailSessionUnauthorized{}
-			if errors.As(err, &detailSessionUnauthorized) {
-				log.WithError(err).Errorf(
-					"failure refreshing bind session even after re-authenticating api session. service %v",
-					mgr.listener.GetServiceName())
-				if len(mgr.routerConnections) == 0 {
-					mgr.listener.CloseWithError(err)
-				}
-				return
-			}
-
-			log.WithError(err).Errorf("failed to to refresh session %v", *mgr.session.ID)
-
-			// try to create new session
-			mgr.createSessionWithPermissionCheck()
-		}
+		// Replace a session the controller no longer serves. A token names the API
+		// session it was made under, so signing in again does not revive it, and
+		// creating the session signs in when that is what is refused.
+		log.WithError(err).Warn("failed to refresh bind session, creating a new one")
+		mgr.createSessionWithPermissionCheck()
+		return
 	}
 
-	// token only returned on created, so if we refreshed the session (as opposed to creating a new one) we have to back-fill it on lookups
-	if session != nil {
-		session.Token = mgr.session.Token
-		mgr.sessionRefreshed(session)
-	}
+	// the token is only returned on create, so a refreshed session takes it from the one in hand
+	session.Token = mgr.session.Token
+	mgr.sessionRefreshed(session)
 }
 
 func (mgr *listenerManager) createSessionWithBackoff() error {
@@ -2621,7 +2636,7 @@ func (mgr *listenerManager) createSessionWithBackoff() error {
 		mgr.service = latestSvc
 	}
 
-	session, err := mgr.context.createSessionWithBackoff(mgr.service, SessionType(SessionBind), mgr.options)
+	session, err := mgr.context.createSessionWithBackoff(context.Background(), mgr.service, SessionType(SessionBind), mgr.options)
 	if session != nil {
 		mgr.sessionRefreshed(session)
 		log.Debug("new service session created")
