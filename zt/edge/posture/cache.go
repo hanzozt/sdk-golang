@@ -155,6 +155,11 @@ func (cache *Cache) Evaluate() {
 
 	cache.setTotpTimeout(lowestTotpTimeout)
 
+	// Every dial comes through here: read the machine only when a service asks about it.
+	if len(activeQueryTypes) == 0 {
+		return
+	}
+
 	candidateData := NewCacheData()
 	candidateData.Index = cache.currentData.Index + 1
 
