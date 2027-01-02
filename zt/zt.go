@@ -17,6 +17,7 @@
 package zt
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"math"
@@ -210,6 +211,7 @@ type ContextImpl struct {
 	events.EventEmmiter
 	authAttemptLock sync.Mutex // guards authAttempt, never held while waiting
 	authAttempt     *authAttempt
+	authPause       time.Duration // owned by the attempt under way
 	routerProxy     func(addr string) *transport.ProxyConfiguration
 
 	maxControlConnections int
@@ -1063,6 +1065,8 @@ func (context *ContextImpl) GetCurrentIdentityWithBackoff() (*rest_model.Identit
 func (context *ContextImpl) authenticate() error {
 	logrus.Debug("attempting to authenticate")
 	prev := context.CtrlClt.ApiSession.Load()
+	// connections made from here on may belong to the new session
+	routers := context.routerConnections.Items()
 
 	apiSession, err := context.CtrlClt.Authenticate()
 
@@ -1071,7 +1075,7 @@ func (context *ContextImpl) authenticate() error {
 	}
 
 	if err == nil || refused(err) {
-		context.CloseAllEdgeRouterConns()
+		context.closeRouterConns(routers)
 		context.sessions.Clear()
 	}
 
@@ -1096,9 +1100,21 @@ func (context *ContextImpl) authenticate() error {
 	return context.onFullAuth(apiSession)
 }
 
+// Reauthenticate signs in afresh, with the credentials as they are now.
 func (context *ContextImpl) Reauthenticate() error {
-	context.CtrlClt.ApiSession.Store(nil)
-	return context.Authenticate()
+	for !context.closed.Load() {
+		context.authAttemptLock.Lock()
+		running := context.authAttempt
+		if running == nil || running.over() {
+			context.CtrlClt.ApiSession.Store(nil)
+			running = context.startAttempt()
+			context.authAttemptLock.Unlock()
+			return context.await(running)
+		}
+		context.authAttemptLock.Unlock()
+		_ = context.await(running) // it began before this call
+	}
+	return errContextClosed
 }
 
 // authAttempt is an authentication under way. err is set before done closes.
@@ -1107,12 +1123,22 @@ type authAttempt struct {
 	err  error
 }
 
+func (attempt *authAttempt) over() bool {
+	select {
+	case <-attempt.done:
+		return true
+	default:
+		return false
+	}
+}
+
 var errContextClosed = errors.New("context closed")
 
 // Authenticate refreshes the API session, and signs in when there is none or the
 // controller refuses it. It tries once. Callers that arrive while an attempt is
 // under way share its result, and Close releases them. A failed result also
-// answers those arriving in the following second or so.
+// answers those arriving in the following pause, which doubles from about a
+// second to about ten while attempts keep failing.
 func (context *ContextImpl) Authenticate() error {
 	if context.closed.Load() {
 		return errContextClosed
@@ -1121,25 +1147,45 @@ func (context *ContextImpl) Authenticate() error {
 	context.authAttemptLock.Lock()
 	attempt := context.authAttempt
 	if attempt == nil {
-		attempt = &authAttempt{done: make(chan struct{})}
-		context.authAttempt = attempt
-		go func() {
-			attempt.err = context.refreshOrAuthenticate()
-			close(attempt.done)
-			if attempt.err != nil {
-				// spaces out attempts, jittered so that clients do not retry together
-				select {
-				case <-time.After(500*time.Millisecond + time.Duration(rand.Int63n(int64(time.Second)))):
-				case <-context.closeNotify:
-				}
-			}
-			context.authAttemptLock.Lock()
-			context.authAttempt = nil
-			context.authAttemptLock.Unlock()
-		}()
+		attempt = context.startAttempt()
 	}
 	context.authAttemptLock.Unlock()
 
+	return context.await(attempt)
+}
+
+// startAttempt starts an authentication. The caller holds authAttemptLock.
+func (context *ContextImpl) startAttempt() *authAttempt {
+	attempt := &authAttempt{done: make(chan struct{})}
+	context.authAttempt = attempt
+	go func() {
+		attempt.err = context.refreshOrAuthenticate()
+		if attempt.err == nil {
+			context.authPause = 0
+		} else {
+			context.authPause = min(max(2*context.authPause, time.Second), 10*time.Second)
+		}
+		pause := context.authPause
+		close(attempt.done)
+
+		if pause > 0 {
+			// jittered so that clients do not retry together
+			select {
+			case <-time.After(pause/2 + time.Duration(rand.Int63n(int64(pause)))):
+			case <-context.closeNotify:
+			}
+		}
+
+		context.authAttemptLock.Lock()
+		defer context.authAttemptLock.Unlock()
+		if context.authAttempt == attempt {
+			context.authAttempt = nil
+		}
+	}()
+	return attempt
+}
+
+func (context *ContextImpl) await(attempt *authAttempt) error {
 	select {
 	case <-attempt.done:
 		return attempt.err
@@ -1225,15 +1271,21 @@ func (context *ContextImpl) ConnectAllAvailableErs() error {
 }
 
 func (context *ContextImpl) CloseAllEdgeRouterConns() {
-	for entry := range context.routerConnections.IterBuffered() {
-		key, val := entry.Key, entry.Val
+	context.closeRouterConns(context.routerConnections.Items())
+}
+
+func (context *ContextImpl) closeRouterConns(conns map[string]edge.RouterConn) {
+	for key, val := range conns {
 		if !val.IsClosed() {
 			if err := val.Close(); err != nil {
 				pfxlog.Logger().WithError(err).Error("error while closing edge router connection")
 			}
 		}
 
-		context.routerConnections.Remove(key)
+		// a newer connection may have taken the address
+		context.routerConnections.RemoveCb(key, func(_ string, v edge.RouterConn, exists bool) bool {
+			return exists && v == val
+		})
 	}
 }
 
@@ -1335,7 +1387,7 @@ func (context *ContextImpl) Dial(serviceName string) (edge.Conn, error) {
 	return context.DialWithOptions(serviceName, defaultOptions)
 }
 
-func (context *ContextImpl) dial(serviceName string, options *DialOptions) (edge.Conn, error) {
+func (context *ContextImpl) dial(ctx context.Context, serviceName string, options *DialOptions) (edge.Conn, error) {
 	edgeDialOptions := &edge.DialOptions{
 		ConnectTimeout:  options.ConnectTimeout,
 		Identity:        options.Identity,
@@ -1366,13 +1418,13 @@ func (context *ContextImpl) dial(serviceName string, options *DialOptions) (edge
 	session, err := context.GetSession(*svc.ID)
 	if err != nil {
 		context.deleteServiceSessions(*svc.ID)
-		if session, err = context.createSessionWithBackoff(svc, SessionType(SessionDial), edgeDialOptions); err != nil {
+		if session, err = context.createSessionWithBackoff(ctx, svc, SessionType(SessionDial), edgeDialOptions); err != nil {
 			return nil, fmt.Errorf("unable to dial service '%v' (%w)", serviceName, err)
 		}
 	}
 
 	pfxlog.Logger().WithField("sessionId", *session.ID).WithField("sessionToken", session.Token).Debug("connecting with session")
-	conn, err := context.dialWhenRouted(svc, session, edgeDialOptions)
+	conn, err := context.dialWhenRouted(ctx, svc, session, edgeDialOptions)
 	if err == nil {
 		return conn, nil
 	}
@@ -1384,13 +1436,13 @@ func (context *ContextImpl) dial(serviceName string, options *DialOptions) (edge
 	}
 
 	context.deleteServiceSessions(*svc.ID)
-	if session, refreshErr = context.createSessionWithBackoff(svc, SessionType(SessionDial), edgeDialOptions); refreshErr != nil {
+	if session, refreshErr = context.createSessionWithBackoff(ctx, svc, SessionType(SessionDial), edgeDialOptions); refreshErr != nil {
 		// couldn't create a new session, report the error
 		return nil, fmt.Errorf("unable to dial service '%s' (%w)", serviceName, refreshErr)
 	}
 
 	// retry with new session
-	conn, err = context.dialWhenRouted(svc, session, edgeDialOptions)
+	conn, err = context.dialWhenRouted(ctx, svc, session, edgeDialOptions)
 	if err == nil {
 		return conn, nil
 	}
@@ -1467,7 +1519,7 @@ var errNoRouter = errors.New("no edge router can be reached")
 // dialWhenRouted dials, and while no edge router can be reached dials again,
 // further apart each time, until the connect timeout has passed. A router that
 // is connecting to its controller is listed without an address for a moment.
-func (context *ContextImpl) dialWhenRouted(service *rest_model.ServiceDetail, session *rest_model.SessionDetail, options *edge.DialOptions) (edge.Conn, error) {
+func (context *ContextImpl) dialWhenRouted(ctx context.Context, service *rest_model.ServiceDetail, session *rest_model.SessionDetail, options *edge.DialOptions) (edge.Conn, error) {
 	deadline := time.Now().Add(options.GetConnectTimeout())
 	for wait := 50 * time.Millisecond; ; wait = min(2*wait, time.Second) {
 		conn, err := context.dialSession(service, session, options)
@@ -1476,6 +1528,8 @@ func (context *ContextImpl) dialWhenRouted(service *rest_model.ServiceDetail, se
 		}
 		select {
 		case <-context.closeNotify:
+			return nil, err
+		case <-ctx.Done():
 			return nil, err
 		case <-time.After(wait):
 		}
@@ -1931,7 +1985,7 @@ func (context *ContextImpl) getOrCreateSession(serviceId string, sessionType Ses
 	return session, nil
 }
 
-func (context *ContextImpl) createSessionWithBackoff(service *rest_model.ServiceDetail, sessionType SessionType, options edge.ConnOptions) (*rest_model.SessionDetail, error) {
+func (context *ContextImpl) createSessionWithBackoff(ctx context.Context, service *rest_model.ServiceDetail, sessionType SessionType, options edge.ConnOptions) (*rest_model.SessionDetail, error) {
 	expBackoff := backoff.NewExponentialBackOff()
 
 	if sessionType == SessionType(rest_model.DialBindDial) {
@@ -1972,7 +2026,7 @@ func (context *ContextImpl) createSessionWithBackoff(service *rest_model.Service
 		context.cacheSession("create", session)
 	}
 
-	return session, backoff.Retry(operation, expBackoff)
+	return session, backoff.Retry(operation, backoff.WithContext(expBackoff, ctx))
 }
 
 // refused reports whether err is the controller saying that it does not know or
@@ -2260,29 +2314,25 @@ func (mgr *listenerManager) run() {
 		}
 	}
 
+	// no router is bound to before the identity to bind under is in hand
+	for {
+		err := mgr.setIdentity()
+		if err == nil {
+			break
+		}
+		log.WithError(err).Warn("could not get the identity to bind under")
+		select {
+		case <-mgr.context.closeNotify:
+			mgr.listener.CloseWithError(errors.New("context closed"))
+			return
+		case <-time.After(time.Second):
+		}
+		if mgr.listener.IsClosed() {
+			return
+		}
+	}
+
 	mgr.makeMoreListeners()
-
-	if mgr.options.BindUsingEdgeIdentity {
-		// nil while another caller is signing in
-		if apiSession := mgr.context.CtrlClt.GetCurrentApiSession(); apiSession != nil {
-			mgr.options.Identity = apiSession.GetIdentityName()
-		}
-	}
-
-	if mgr.options.Identity != "" {
-		id, err := mgr.context.CtrlClt.GetIdentity()
-
-		if err != nil {
-			panic("could not get identity during run")
-		}
-
-		identitySecret, err := signing.AssertIdentityWithSecret(id.Cert().PrivateKey)
-		if err != nil {
-			log.WithError(err).Error("failed to sign identity")
-		} else {
-			mgr.options.IdentitySecret = string(identitySecret)
-		}
-	}
 
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
@@ -2334,6 +2384,37 @@ func (mgr *listenerManager) run() {
 			mgr.listener.CloseWithError(errors.New("context closed"))
 		}
 	}
+}
+
+// setIdentity fills in the identity the service is bound under, if one was asked for.
+func (mgr *listenerManager) setIdentity() error {
+	if mgr.options.BindUsingEdgeIdentity {
+		if err := mgr.context.ensureApiSession(); err != nil {
+			return err
+		}
+		apiSession := mgr.context.CtrlClt.GetCurrentApiSession()
+		if apiSession == nil {
+			return errors.New("another sign-in is under way")
+		}
+		mgr.options.Identity = apiSession.GetIdentityName()
+	}
+
+	if mgr.options.Identity == "" {
+		return nil
+	}
+
+	id, err := mgr.context.CtrlClt.GetIdentity()
+	if err != nil {
+		return err
+	}
+
+	identitySecret, err := signing.AssertIdentityWithSecret(id.Cert().PrivateKey)
+	if err != nil {
+		pfxlog.Logger().WithError(err).Error("failed to sign identity")
+	} else {
+		mgr.options.IdentitySecret = string(identitySecret)
+	}
+	return nil
 }
 
 func (mgr *listenerManager) sessionRefreshed(session *rest_model.SessionDetail) {
@@ -2544,10 +2625,7 @@ func (mgr *listenerManager) refreshSession() {
 		if refused(err) {
 			log.WithError(err).Debugf("failure refreshing bind session for service %v", mgr.listener.GetServiceName())
 			if err := mgr.context.EnsureAuthenticated(mgr.options); err != nil {
-				err := fmt.Errorf("unable to establish API session (%w)", err)
-				if len(mgr.routerConnections) == 0 && refused(err) {
-					mgr.listener.CloseWithError(err)
-				}
+				log.WithError(err).Error("unable to establish API session")
 				return
 			}
 		}
@@ -2558,9 +2636,6 @@ func (mgr *listenerManager) refreshSession() {
 				log.WithError(err).Errorf(
 					"failure refreshing bind session even after re-authenticating api session. service %v",
 					mgr.listener.GetServiceName())
-				if len(mgr.routerConnections) == 0 {
-					mgr.listener.CloseWithError(err)
-				}
 				return
 			}
 
@@ -2593,7 +2668,7 @@ func (mgr *listenerManager) createSessionWithBackoff() error {
 		mgr.service = latestSvc
 	}
 
-	session, err := mgr.context.createSessionWithBackoff(mgr.service, SessionType(SessionBind), mgr.options)
+	session, err := mgr.context.createSessionWithBackoff(context.Background(), mgr.service, SessionType(SessionBind), mgr.options)
 	if session != nil {
 		mgr.sessionRefreshed(session)
 		log.Debug("new service session created")

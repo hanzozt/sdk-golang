@@ -72,7 +72,7 @@ func NewManagementApiClientWithConfig(config *ApiClientConfig) *ManagementApiCli
 	ret.API = &api
 	ret.AuthEnabledApi = &api
 
-	api.doOnceCacheVersionInfo()
+	_ = api.loadVersion()
 
 	return ret
 }
@@ -240,7 +240,7 @@ func (self *ZitiEdgeManagement) ExchangeTokens(curTokens *oidc.Tokens[*oidc.IDTo
 
 // ControllerSupportsHa checks if the controller supports high-availability by inspecting its capabilities.
 func (self *ZitiEdgeManagement) ControllerSupportsHa() bool {
-	self.doOnceCacheVersionInfo()
+	_ = self.loadVersion()
 
 	if self.versionInfo != nil && self.versionInfo.Capabilities != nil {
 		return stringz.Contains(self.versionInfo.Capabilities, string(rest_model.CapabilitiesHACONTROLLER))
@@ -251,7 +251,7 @@ func (self *ZitiEdgeManagement) ControllerSupportsHa() bool {
 
 // ControllerSupportsOidc checks if the controller supports OIDC authentication by inspecting its capabilities.
 func (self *ZitiEdgeManagement) ControllerSupportsOidc() bool {
-	self.doOnceCacheVersionInfo()
+	_ = self.loadVersion()
 
 	if self.versionInfo != nil && self.versionInfo.Capabilities != nil {
 		return stringz.Contains(self.versionInfo.Capabilities, string(rest_model.CapabilitiesOIDCAUTH))
@@ -276,16 +276,4 @@ func (self *ZitiEdgeManagement) loadVersion() error {
 	}
 	self.versionInfo = resp.Payload.Data
 	return nil
-}
-
-// doOnceCacheVersionInfo repeats loadVersion until the controller answers.
-func (self *ZitiEdgeManagement) doOnceCacheVersionInfo() {
-	for {
-		err := self.loadVersion()
-		if err == nil {
-			return
-		}
-		pfxlog.Logger().WithError(err).Error("trying again in 5s")
-		time.Sleep(5 * time.Second)
-	}
 }

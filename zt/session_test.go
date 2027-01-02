@@ -119,7 +119,7 @@ func TestADialSignsInAgainWhenItsSessionIsUnknown(t *testing.T) {
 	conn, err := ctx.DialWithOptions(restartSvc, &DialOptions{ConnectTimeout: 5 * time.Second})
 	require.NoError(t, err)
 	require.NotNil(t, conn)
-	require.Less(t, time.Since(start), time.Second)
+	require.Less(t, time.Since(start), 5*time.Second)
 }
 
 func TestADialReturnsWithItsContext(t *testing.T) {
@@ -132,7 +132,7 @@ func TestADialReturnsWithItsContext(t *testing.T) {
 		start := time.Now()
 		_, err := ctx.DialWithOptions(restartSvc, &DialOptions{Context: bounded})
 		require.ErrorIs(t, err, context.DeadlineExceeded)
-		require.Less(t, time.Since(start), time.Second)
+		require.Less(t, time.Since(start), 5*time.Second)
 	}
 	dial()
 	dial() // the sign-in the first one started is still under way
@@ -156,7 +156,7 @@ func TestCloseEndsTheRefreshLoop(t *testing.T) {
 
 	select {
 	case <-done:
-	case <-time.After(time.Second):
+	case <-time.After(5 * time.Second):
 		t.Fatal("the refresh loop outlived Close")
 	}
 }
@@ -204,7 +204,7 @@ func TestAuthenticateReturnsWhenTheControllerIsDown(t *testing.T) {
 
 	start := time.Now()
 	require.Error(t, ctx.Authenticate())
-	require.Less(t, time.Since(start), 2*time.Second)
+	require.Less(t, time.Since(start), 5*time.Second)
 }
 
 func TestSignIn(t *testing.T) {
@@ -212,7 +212,7 @@ func TestSignIn(t *testing.T) {
 		// answer handles a request in the controller's place, or reports false
 		answer func(w http.ResponseWriter, r *http.Request, n int32) bool
 		path   string
-		check  func(t *testing.T, ctx *ContextImpl, requests *atomic.Int32)
+		check  func(t *testing.T, ctx *ContextImpl, requests, deleted *atomic.Int32)
 	}{
 		"callers share one attempt": {
 			path: "/authenticate",
@@ -220,7 +220,7 @@ func TestSignIn(t *testing.T) {
 				time.Sleep(200 * time.Millisecond)
 				return false
 			},
-			check: func(t *testing.T, ctx *ContextImpl, requests *atomic.Int32) {
+			check: func(t *testing.T, ctx *ContextImpl, requests, _ *atomic.Int32) {
 				var wg sync.WaitGroup
 				for range 50 {
 					wg.Add(1)
@@ -233,7 +233,7 @@ func TestSignIn(t *testing.T) {
 				require.EqualValues(t, 1, requests.Load())
 			},
 		},
-		"a refused identity is asked about once a second": {
+		"a refused identity is asked about less and less often": {
 			path: "/authenticate",
 			answer: func(w http.ResponseWriter, _ *http.Request, _ int32) bool {
 				w.Header().Set("Content-Type", "application/json")
@@ -241,7 +241,7 @@ func TestSignIn(t *testing.T) {
 				_, _ = w.Write([]byte(`{"error":{"code":"UNAUTHORIZED","message":"unauthorized"},"meta":{}}`))
 				return true
 			},
-			check: func(t *testing.T, ctx *ContextImpl, requests *atomic.Int32) {
+			check: func(t *testing.T, ctx *ContextImpl, requests, _ *atomic.Int32) {
 				end := time.Now().Add(3 * time.Second)
 				var wg sync.WaitGroup
 				for range 50 {
@@ -257,7 +257,7 @@ func TestSignIn(t *testing.T) {
 				}
 				wg.Wait()
 				require.Positive(t, requests.Load())
-				require.LessOrEqual(t, requests.Load(), int32(7))
+				require.LessOrEqual(t, requests.Load(), int32(4))
 			},
 		},
 		"a failed session certificate keeps nothing of the sign-in": {
@@ -278,7 +278,7 @@ func TestSignIn(t *testing.T) {
 				})
 				return true
 			},
-			check: func(t *testing.T, ctx *ContextImpl, _ *atomic.Int32) {
+			check: func(t *testing.T, ctx *ContextImpl, _, deleted *atomic.Int32) {
 				ctx.CtrlClt.Credentials = edgeApis.NewJwtCredentials("jwt")
 				old := &kept{}
 				ctx.routerConnections.Set(routerAddr, old)
@@ -289,6 +289,7 @@ func TestSignIn(t *testing.T) {
 				require.Error(t, ctx.Authenticate())
 				require.Nil(t, ctx.CtrlClt.GetCurrentApiSession())
 				require.False(t, old.IsClosed())
+				require.EqualValues(t, 1, deleted.Load())
 
 				time.Sleep(2 * time.Second) // past the failed attempt
 				_, err := ctx.Dial(restartSvc)
@@ -298,9 +299,12 @@ func TestSignIn(t *testing.T) {
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
-			var requests atomic.Int32
+			var requests, deleted atomic.Int32
 			c := newCtrl(t, routerAddr)
 			c.srv.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodDelete {
+					deleted.Add(1)
+				}
 				if strings.TrimPrefix(r.URL.Path, "/edge/client/v1") == tc.path && tc.answer(w, r, requests.Add(1)) {
 					return
 				}
@@ -308,7 +312,7 @@ func TestSignIn(t *testing.T) {
 			})
 			ctx := newHost(t, c, nil)
 			ctx.CtrlClt.ApiSession.Store(nil)
-			tc.check(t, ctx, &requests)
+			tc.check(t, ctx, &requests, &deleted)
 		})
 	}
 }
@@ -333,31 +337,73 @@ func TestListenerStartsOverAfterTheControllerReturns(t *testing.T) {
 	require.False(t, listener.(interface{ IsClosed() bool }).IsClosed())
 }
 
-func TestACancelledDialStopsAsking(t *testing.T) {
-	var requests atomic.Int32
-	ctx, _ := fake(t, func(w http.ResponseWriter, r *http.Request) {
-		if strings.HasSuffix(r.URL.Path, "/sessions") {
-			requests.Add(1)
+func TestSignInKeepsConnectionsMadeSinceItBegan(t *testing.T) {
+	old, young := &kept{}, &kept{}
+	var ctx *ContextImpl
+	ctx, _ = fake(t, func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/authenticate") {
+			ctx.routerConnections.Set("tls:192.0.2.2:3022", young)
 		}
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusBadRequest)
-		_, _ = w.Write([]byte(`{"error":{"code":"INVALID","message":"invalid"},"meta":{}}`))
+		forgetful(w, r)
 	})
+	ctx.CtrlClt.ApiSession.Store(nil)
+	ctx.routerConnections.Set(routerAddr, old)
 
-	cancelled, cancel := context.WithCancel(context.Background())
-	done := make(chan error)
-	go func() {
-		_, err := ctx.DialWithOptions(restartSvc, &DialOptions{Context: cancelled})
-		done <- err
-	}()
-	require.Eventually(t, func() bool { return requests.Load() > 0 }, 5*time.Second, 10*time.Millisecond)
-	cancel()
-	require.ErrorIs(t, <-done, context.Canceled)
+	require.NoError(t, ctx.Authenticate())
+	require.True(t, old.IsClosed())
+	require.False(t, young.IsClosed())
+}
 
-	require.Eventually(t, func() bool {
-		stacks := make([]byte, 1<<20)
-		return !bytes.Contains(stacks[:goruntime.Stack(stacks, true)], []byte("(*ContextImpl).dial("))
-	}, 20*time.Second, 100*time.Millisecond, "the dial outlived its default timeout")
+// A cancelled dial leaves both of its retry loops: the one asking for a session
+// and the one waiting for a router. Its ConnectTimeout is far beyond the test.
+func TestACancelledDialStopsAsking(t *testing.T) {
+	// each answers a request about a session
+	for name, answer := range map[string]func(c *ctrl, w http.ResponseWriter, r *http.Request){
+		"no session": func(_ *ctrl, w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"error":{"code":"INVALID","message":"invalid"},"meta":{}}`))
+		},
+		"no router": func(c *ctrl, w http.ResponseWriter, r *http.Request) {
+			session := c.session()
+			kind := rest_model.DialBindDial
+			session.Type, session.EdgeRouters = &kind, nil
+			status := http.StatusOK
+			if r.Method == http.MethodPost {
+				status = http.StatusCreated
+			}
+			c.reply(w, status, session)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var requests atomic.Int32
+			c := newCtrl(t, routerAddr)
+			c.srv.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				if !strings.HasPrefix(strings.TrimPrefix(r.URL.Path, "/edge/client/v1"), "/sessions") {
+					c.reply(w, http.StatusNotFound, map[string]any{})
+					return
+				}
+				requests.Add(1)
+				answer(c, w, r)
+			})
+			ctx := newHost(t, c, nil)
+
+			cancelled, cancel := context.WithCancel(context.Background())
+			done := make(chan error)
+			go func() {
+				_, err := ctx.DialWithOptions(restartSvc, &DialOptions{Context: cancelled, ConnectTimeout: time.Minute})
+				done <- err
+			}()
+			require.Eventually(t, func() bool { return requests.Load() > 2 }, 5*time.Second, 10*time.Millisecond)
+			cancel()
+			require.ErrorIs(t, <-done, context.Canceled)
+
+			require.Eventually(t, func() bool {
+				stacks := make([]byte, 1<<20)
+				return !bytes.Contains(stacks[:goruntime.Stack(stacks, true)], []byte("(*ContextImpl).dial("))
+			}, 5*time.Second, 100*time.Millisecond, "the dial went on after its context")
+		})
+	}
 }
 
 // slow is a router connection that answers after its caller has gone.

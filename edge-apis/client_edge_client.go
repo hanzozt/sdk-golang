@@ -80,8 +80,6 @@ func NewClientApiClientWithConfig(config *ApiClientConfig) *ClientApiClient {
 	ret.API = &api
 	ret.AuthEnabledApi = &api
 
-	go func() { _ = api.loadVersion() }() // warms the cache
-
 	return ret
 }
 

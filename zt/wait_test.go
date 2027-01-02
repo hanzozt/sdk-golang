@@ -1,6 +1,7 @@
 package zt
 
 import (
+	"context"
 	"crypto/x509"
 	"net/http"
 	"net/http/httptest"
@@ -106,7 +107,7 @@ func TestADialWaitsForARouterWithoutSpinning(t *testing.T) {
 	ctx, asked := waiting(t, ``)
 	start := time.Now()
 	id, name := "svc", "ingress"
-	_, err := ctx.dialWhenRouted(&rest_model.ServiceDetail{BaseEntity: rest_model.BaseEntity{ID: &id}, Name: &name},
+	_, err := ctx.dialWhenRouted(context.Background(), &rest_model.ServiceDetail{BaseEntity: rest_model.BaseEntity{ID: &id}, Name: &name},
 		listing(nil), &edge.DialOptions{ConnectTimeout: 3 * time.Second})
 	require.ErrorIs(t, err, errNoRouter)
 	require.Greater(t, time.Since(start), 2*time.Second)

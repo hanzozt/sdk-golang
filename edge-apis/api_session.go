@@ -175,6 +175,9 @@ func (a *ApiSessionLegacy) GetId() string {
 }
 
 func (a *ApiSessionLegacy) GetIdentityName() string {
+	if a.Detail.Identity == nil {
+		return ""
+	}
 	return a.Detail.Identity.Name
 }
 

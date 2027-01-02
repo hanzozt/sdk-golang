@@ -114,7 +114,7 @@ func (dialer *dialer) dial(ctx context.Context, network, address string) (net.Co
 func (self *ContextImpl) DialWithOptions(serviceName string, options *DialOptions) (edge.Conn, error) {
 	ctx := options.Context
 	if ctx == nil {
-		return self.dial(serviceName, options)
+		return self.dial(context.Background(), serviceName, options)
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, fmt.Errorf("unable to dial service '%s' (%w)", serviceName, err)
@@ -134,7 +134,7 @@ func (self *ContextImpl) DialWithOptions(serviceName string, options *DialOption
 	// unbuffered, so a connection has one owner: the caller, or else the dial
 	done := make(chan result)
 	go func() {
-		conn, err := self.dial(serviceName, &bounded)
+		conn, err := self.dial(ctx, serviceName, &bounded)
 		select {
 		case done <- result{conn, err}:
 		case <-ctx.Done():
